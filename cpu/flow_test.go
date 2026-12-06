@@ -52,7 +52,7 @@ func TestPushPop(t *testing.T) {
 func TestCallRet(t *testing.T) {
 	c := New()
 	c.Load([]uint16{w(0x38, 0, 0), 0x020}, 0x010) // call 0x020 at 0x010
-	c.Load([]uint16{w(0x39, 0, 0)}, 0x020)         // ret
+	c.Load([]uint16{w(0x39, 0, 0)}, 0x020)        // ret
 	c.PC = 0x010
 	c.Step()
 	if c.PC != 0x020 || c.Mem[0xBEF] != 0x012 || c.SP != 0xBEF {

@@ -26,7 +26,17 @@ type Access struct {
 type Heat struct{ Fetch, Read, Write [4096]uint8 }
 
 // Decay fades every cell by `by`, saturating at 0. The UI calls it once per frame.
-func (h *Heat) Decay(by uint8) {}
+func (h *Heat) Decay(by uint8) {
+	for _, arr := range []*[4096]uint8{&h.Fetch, &h.Read, &h.Write} {
+		for i, v := range arr {
+			if v > by {
+				arr[i] = v - by
+			} else {
+				arr[i] = 0
+			}
+		}
+	}
+}
 
 // CPU is the whole machine state.
 type CPU struct {
@@ -40,6 +50,8 @@ type CPU struct {
 	Frame   uint16
 	Heat    Heat
 
+	key     uint16
+	rng     uint16
 	tracing bool
 	trace   []Access
 }
@@ -57,6 +69,7 @@ func New() *CPU {
 func (c *CPU) Reset() {
 	*c = CPU{trace: c.trace[:0]}
 	c.SP = isa.SPInit
+	c.rng = 0xACE1
 }
 
 // Load copies words into memory starting at origin (wrapping).
@@ -93,12 +106,30 @@ func (c *CPU) fetch() uint16 {
 func (c *CPU) read(a uint16) uint16 {
 	a &= addrMask
 	c.touch(a, Read)
+	switch {
+	case a == isa.KEY:
+		k := c.key
+		c.key = 0
+		return k
+	case a == isa.RAND:
+		c.rng ^= c.rng << 7
+		c.rng ^= c.rng >> 9
+		c.rng ^= c.rng << 8
+		return c.rng
+	case a == isa.FRAME:
+		return c.Frame
+	case a > isa.FRAME && a <= 0xBFF:
+		return 0
+	}
 	return c.Mem[a]
 }
 
 func (c *CPU) write(a, v uint16) {
 	a &= addrMask
 	c.touch(a, Write)
+	if a >= isa.KEY && a <= 0xBFF {
+		return // I/O page: writes ignored
+	}
 	c.Mem[a] = v
 }
 
@@ -222,6 +253,16 @@ func (c *CPU) fault(code uint8, pc uint16) {
 	c.Fault = fmt.Sprintf("illegal opcode 0x%02X at 0x%03X", code, pc)
 }
 
-func (c *CPU) SetKey(k uint16)  {}
-func (c *CPU) SetSeed(s uint16) {}
-func (c *CPU) Tick()            {}
+// SetKey latches the last key pressed (0 none, 1 up, 2 right, 3 down, 4 left, 5 enter).
+func (c *CPU) SetKey(k uint16) { c.key = k }
+
+// SetSeed seeds RAND; 0 is replaced by the reset seed because xorshift would stick at 0.
+func (c *CPU) SetSeed(s uint16) {
+	if s == 0 {
+		s = 0xACE1
+	}
+	c.rng = s
+}
+
+// Tick advances the FRAME counter; the UI calls it once per frame.
+func (c *CPU) Tick() { c.Frame++ }
