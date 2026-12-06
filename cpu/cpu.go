@@ -162,9 +162,52 @@ func (c *CPU) exec() {
 		c.aluStore(a, code, 0)
 	case 0x20, 0x21, 0x25, 0x2A:
 		c.aluStore(a, code, imm)
+	case 0x30:
+		c.PC = imm & addrMask
+	case 0x31, 0x32, 0x33, 0x34, 0x35, 0x36:
+		if c.cond(code) {
+			c.PC = imm & addrMask
+		}
+	case 0x38: // call
+		c.push(c.PC)
+		c.PC = imm & addrMask
+	case 0x39: // ret
+		c.PC = c.pop() & addrMask
+	case 0x3A:
+		c.push(c.R[b])
+	case 0x3B:
+		c.R[a] = c.pop()
 	default:
 		c.fault(code, pc)
 	}
+}
+
+func (c *CPU) cond(code uint8) bool {
+	switch code {
+	case 0x31:
+		return c.Z
+	case 0x32:
+		return !c.Z
+	case 0x33:
+		return c.C
+	case 0x34:
+		return !c.C
+	case 0x35:
+		return c.N
+	default: // 0x36 jnn
+		return !c.N
+	}
+}
+
+func (c *CPU) push(v uint16) {
+	c.SP = (c.SP - 1) & addrMask
+	c.write(c.SP, v)
+}
+
+func (c *CPU) pop() uint16 {
+	v := c.read(c.SP)
+	c.SP = (c.SP + 1) & addrMask
+	return v
 }
 
 // aluStore runs the ALU on R[a] and writes the result back unless it is a compare.
