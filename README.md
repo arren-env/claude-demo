@@ -36,7 +36,7 @@ The terminal needs at least **100 columns × 36 rows**. The full developer layou
 
 | Member | Role | Contributions |
 | --- | --- | --- |
-| **zenitsu-pvtttt** | Instruction set and CPU | Designed the instruction set and implemented the CPU emulator, memory-mapped I/O, and disassembler. Built Blockfall and Inspect a Pixel. |
+| **Bhavesh** | Instruction set and CPU | Designed the instruction set and implemented the CPU emulator, memory-mapped I/O, and disassembler. Built Blockfall and Inspect a Pixel. |
 | **Ayush** | Assembler and programs | Implemented the assembler, wrote Snake and Demo, and added program tests that run on the emulated CPU. |
 | **Kaushal Tarpara** | Terminal interface | Built the terminal UI, game launcher, assembly editor, board and developer views, and CPU activity display. |
 
