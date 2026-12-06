@@ -61,18 +61,31 @@ func TestProfileSharesAddUp(t *testing.T) {
 // The bug the user saw: at game speed the source pane scrolled almost every
 // frame. It must hold still while the game runs.
 func TestSourceViewHoldsStillWhileGameRuns(t *testing.T) {
-	m := ticks(realGame(t, "snake.asm"), 60) // settle
-	first, moves := sourceTop(m), 0
-	prev := first
-	for f := 0; f < 120; f++ {
-		m = ticks(m, 1)
-		if top := sourceTop(m); top != prev {
-			moves++
-			prev = top
-		}
+	for _, name := range []string{"snake.asm", "blockfall.asm"} {
+		t.Run(name, func(t *testing.T) {
+			m := ticks(realGame(t, name), 60) // settle
+			top, moves := sourceTop(m), 0
+			for f := 0; f < 120; f++ {
+				m = ticks(m, 1)
+				if next := sourceTop(m); next != top {
+					moves++
+					top = next
+				}
+			}
+			if moves > 1 {
+				t.Errorf("source pane scrolled %d times in 2 s, want ≤ 1", moves)
+			}
+		})
 	}
-	if moves > 1 {
-		t.Errorf("source pane scrolled %d times in 2 s of Snake (from line %s), want ≤ 1", moves, first)
+}
+
+func TestWindowsSourceDoesNotMoveTerminalCursor(t *testing.T) {
+	md := New(cpu.New(), []Program{{Name: "windows.asm", Src: "; Windows source\r\nstart: nop\r\njmp start\r\n"}}).(Model)
+	for _, size := range []bt.WindowSizeMsg{{Width: compactW, Height: compactH}, {Width: fullW, Height: fullH}} {
+		model, _ := md.Update(size)
+		if strings.ContainsRune(model.View(), '\r') {
+			t.Errorf("%d×%d frame contains a carriage return from the source pane", size.Width, size.Height)
+		}
 	}
 }
 
@@ -95,6 +108,36 @@ func TestPausedShowsExactLine(t *testing.T) {
 		t.Error("paused: source ▶ line and disassembly should be shown")
 	}
 
+}
+
+func TestRegisterPaneRefreshesAtReadableRate(t *testing.T) {
+	m := ticks(realGame(t, "blockfall.asm"), 15)
+	registers := func(m bt.Model) string { return m.(Model).paneRegisters(middleW, 10) }
+	first := registers(m)
+	for frame := 1; frame < 15; frame++ {
+		m = ticks(m, 1)
+		if registers(m) != first {
+			t.Fatalf("register pane changed after just %d frames", frame)
+		}
+	}
+	m = ticks(m, 1)
+	if registers(m) == first {
+		t.Fatal("register pane should refresh after a quarter second")
+	}
+}
+
+func TestRegisterPaneShowsPauseAndStepImmediately(t *testing.T) {
+	m := ticks(realGame(t, "blockfall.asm"), 2)
+	m = press(m, "space")
+	md := m.(Model)
+	before := md.paneRegisters(middleW, 10)
+	if !strings.Contains(ansi.Strip(before), "NOW ") {
+		t.Fatal("pausing should immediately show the current instruction")
+	}
+	md = press(m, "s").(Model)
+	if md.paneRegisters(middleW, 10) == before {
+		t.Fatal("single-stepping should immediately refresh the registers")
+	}
 }
 
 func TestActivityExplainsSnake(t *testing.T) {

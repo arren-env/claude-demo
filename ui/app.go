@@ -40,10 +40,11 @@ const (
 	dispH   = 18 // 16 half-block rows + border
 	memH    = 35 // 32 half-block rows + legend + border
 
-	fps            = 60
-	heatDecayFrame = 12
-	runBudget      = 10 * time.Millisecond // max CPU time per frame (plan §6)
-	runChunk       = 4096                  // instructions per Run call inside the budget
+	fps                   = 60
+	registerRefreshFrames = fps / 4
+	heatDecayFrame        = 12
+	runBudget             = 10 * time.Millisecond // max CPU time per frame (plan §6)
+	runChunk              = 4096                  // instructions per Run call inside the budget
 )
 
 // speeds are the clock steps for +/- (Hz); 0 means MAX (as fast as the budget allows).
@@ -84,6 +85,9 @@ type Model struct {
 
 	prof   profile // where the CPU spends its time (activity pane, hot lines)
 	srcTop int     // first source line shown (0-based); moves only when needed
+
+	registerSample      []string // rendered rows held between fast-play refreshes
+	registerSampleFrame uint16
 
 	booting   bool // fake BIOS screen before the machine starts
 	bootFrame int
@@ -217,11 +221,14 @@ func (m *Model) load(i int) {
 // install shows src in the source pane and puts the assembled program
 // into a freshly reset machine.
 func (m *Model) install(src string, p asm.Program) {
+	// A carriage return in the source pane moves the terminal cursor mid-row.
+	src = strings.ReplaceAll(src, "\r\n", "\n")
 	m.srcLine = strings.Split(strings.TrimRight(src, "\n"), "\n")
 	m.prog = p
 	m.prof = buildProfile(p)
 	m.srcTop = 0
 	m.acc = 0
+	m.registerSample = nil
 	m.mach.Reset()
 	if len(p.Errors) == 0 && len(p.Words) > 0 {
 		m.mach.Load(p.Words, 0)
@@ -234,6 +241,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	next, cmd := m.update(msg)
 	if md, ok := next.(Model); ok {
 		md.scrollSource()
+		if md.scr == scrGame && !md.booting && !md.traceExact() {
+			frame := md.mach.State().Frame
+			if md.registerSample == nil || m.traceExact() || frame-md.registerSampleFrame >= registerRefreshFrames {
+				md.registerSample = md.registerRows()
+				md.registerSampleFrame = frame
+			}
+		}
 		next = md
 	}
 	return next, cmd
@@ -549,6 +563,14 @@ func (m Model) paneDisplay(w, h int) string {
 }
 
 func (m Model) paneRegisters(w, h int) string {
+	body := m.registerSample
+	if body == nil || m.traceExact() || m.mach.State().Halted {
+		body = m.registerRows()
+	}
+	return m.pane("REGISTERS", body, w, h)
+}
+
+func (m Model) registerRows() []string {
 	s := m.mach.State()
 	now, _ := cpu.Disassemble(s.Mem[:], s.PC)
 	reg := func(i int) string {
@@ -560,7 +582,7 @@ func (m Model) paneRegisters(w, h int) string {
 		}
 		return m.st.dim.Render("○" + n)
 	}
-	body := []string{
+	return []string{
 		m.nowLine(now),
 		"",
 		reg(0) + "  " + reg(1) + "  " + reg(2) + "  " + reg(3),
@@ -569,7 +591,6 @@ func (m Model) paneRegisters(w, h int) string {
 			m.st.dim.Render("SP ") + m.st.fg.Render(fmt.Sprintf("%04X", s.SP)) + "  " +
 			m.st.dim.Render("FLAGS ") + flag(s.Z, "Z") + " " + flag(s.N, "N") + " " + flag(s.C, "C"),
 	}
-	return m.pane("REGISTERS", body, w, h)
 }
 
 func (m Model) paneMemory(w, h int) string {
