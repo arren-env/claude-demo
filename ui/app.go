@@ -191,6 +191,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.w, m.h = msg.Width, msg.Height
 		m.sizeEditor()
 	case tea.KeyMsg:
+		if msg.Type == tea.KeyRunes && len(msg.Runes) > 1 && !msg.Paste && !m.editing {
+			return m.keyBurst(msg.Runes)
+		}
 		k := msg.String()
 		switch {
 		case k == "ctrl+c":
@@ -250,6 +253,31 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tick()
 	}
 	return m, nil
+}
+
+// keyBurst handles several typed keys that arrived in one read (fast typing,
+// key mashing, slow links) one at a time. Once the editor opens, the rest of
+// the burst is typed into it as text.
+func (m Model) keyBurst(runes []rune) (tea.Model, tea.Cmd) {
+	var next tea.Model = m
+	var cmds []tea.Cmd
+	for i, r := range runes {
+		cur := next.(Model)
+		if cur.editing {
+			var cmd tea.Cmd
+			next, cmd = cur.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: runes[i:]})
+			return next, tea.Batch(append(cmds, cmd)...)
+		}
+		if r == 'q' && !cur.booting && !cur.help {
+			return cur, tea.Quit
+		}
+		var cmd tea.Cmd
+		next, cmd = cur.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		if cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	}
+	return next, tea.Batch(cmds...)
 }
 
 // KEY port codes (ISA §4.4).

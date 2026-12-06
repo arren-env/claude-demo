@@ -199,3 +199,34 @@ func TestHeaderShowsSpeedAndIPS(t *testing.T) {
 		t.Errorf("header should show clock and IPS:\n%s", strings.SplitN(v, "\n", 2)[0])
 	}
 }
+
+// Terminals can deliver several typed keys in one read; Bubble Tea then
+// sends one KeyMsg with many runes. Each rune must still act as a key.
+func TestKeyBurstIsHandledKeyByKey(t *testing.T) {
+	sp := newSpy()
+	m := asTea(testModel(sp))
+	m, _ = m.Update(bt.KeyMsg{Type: bt.KeyRunes, Runes: []rune("+++")})
+	if got := m.(Model).speedLabel(); got != "30 kHz" {
+		t.Errorf(`burst "+++" from 2 kHz = %q, want 30 kHz`, got)
+	}
+	m, _ = m.Update(bt.KeyMsg{Type: bt.KeyRunes, Runes: []rune(" e")})
+	if m.(Model).running || !m.(Model).editing {
+		t.Errorf(`burst " e" should pause then open the editor (running=%v editing=%v)`,
+			m.(Model).running, m.(Model).editing)
+	}
+	m, _ = m.Update(bt.KeyMsg{Type: bt.KeyRunes, Runes: []rune("qq")})
+	if !strings.Contains(m.(Model).ed.Value(), "qq") {
+		t.Error("in the editor a burst is typed as text")
+	}
+	m, _ = m.Update(bt.KeyMsg{Type: bt.KeyEsc})
+	_, cmd := m.Update(bt.KeyMsg{Type: bt.KeyRunes, Runes: []rune("wq")})
+	if cmd == nil {
+		t.Fatal(`burst "wq" should quit on the q`)
+	}
+	if _, ok := cmd().(bt.QuitMsg); !ok {
+		t.Error(`burst "wq" should return tea.Quit`)
+	}
+	if len(sp.keys) == 0 || sp.keys[len(sp.keys)-1] != keyUp {
+		t.Errorf("w in a burst should still reach the game, keys=%v", sp.keys)
+	}
+}
