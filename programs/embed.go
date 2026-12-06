@@ -1,5 +1,16 @@
 // Package programs embeds the bundled assembly programs. Owner: P2.
 package programs
 
+import _ "embed"
+
+//go:embed demo.asm
+var Demo string
+
+//go:embed snake.asm
+var Snake string
+
 // All lists the bundled programs for the UI's program picker.
-var All []struct{ Name, Src string }
+var All = []struct{ Name, Src string }{
+	{Name: "demo.asm", Src: Demo},
+	{Name: "snake.asm", Src: Snake},
+}
