@@ -1,7 +1,18 @@
 // Package ui is the Bubble Tea terminal app. Owner: P3.
 package ui
 
-import "gift16/cpu"
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+
+	"gift16/asm"
+	"gift16/cpu"
+)
 
 // Machine is what the UI needs; *cpu.CPU and the mock both satisfy it.
 type Machine interface {
@@ -15,3 +26,501 @@ type Machine interface {
 }
 
 var _ Machine = (*cpu.CPU)(nil)
+
+// Program is one bundled source file the user can pick.
+type Program struct{ Name, Src string }
+
+// Layout thresholds (plan §3).
+const (
+	fullW, fullH       = 160, 45
+	compactW, compactH = 100, 36
+
+	middleW = 52 // display + registers column
+	rightW  = 68 // memory + disassembly column (64 cells + border + padding)
+	dispH   = 18 // 16 half-block rows + border
+	memH    = 35 // 32 half-block rows + legend + border
+
+	fps            = 60
+	heatDecayFrame = 12
+	runBudget      = 10 * time.Millisecond // max CPU time per frame (plan §6)
+	runChunk       = 4096                  // instructions per Run call inside the budget
+)
+
+// speeds are the clock steps for +/- (Hz); 0 means MAX (as fast as the budget allows).
+var speeds = []int{1, 2, 5, 10, 30, 100, 300, 1_000, 2_000, 3_000, 10_000, 30_000, 100_000, 300_000, 1_000_000, 0}
+
+const defaultSpeed = 8 // 2 kHz
+
+type tickMsg time.Time
+
+func tick() tea.Cmd {
+	return tea.Tick(time.Second/fps, func(t time.Time) tea.Msg { return tickMsg(t) })
+}
+
+// Model is the whole UI state.
+type Model struct {
+	mach    Machine
+	progs   []Program
+	cur     int
+	prog    asm.Program
+	srcLine []string
+
+	w, h    int
+	running bool
+	speed   int // index into speeds
+	acc     int // instructions owed, in 1/fps units (exact at slow clocks)
+
+	ips      int // measured instructions per second
+	ipsFrom  time.Time
+	ipsCount uint64
+
+	editorState
+	assemble func(string) asm.Program
+
+	booting   bool // fake BIOS screen before the machine starts
+	bootFrame int
+	help      bool // keys overlay
+
+	th    Theme
+	st    styles
+	cache *renderCache
+}
+
+// New builds the UI around a machine and the list of bundled programs.
+func New(m Machine, progs []Program, opts ...Option) tea.Model {
+	md := Model{
+		mach:     m,
+		progs:    append([]Program(nil), progs...), // edits must not change the caller's list
+		running:  true,
+		speed:    defaultSpeed,
+		assemble: asm.Assemble,
+		th:       GiftPhosphor,
+		cache:    newRenderCache(),
+	}
+	md.st = newStyles(md.th)
+	md.ed = newEditor(md.th)
+	for _, o := range opts {
+		o(&md)
+	}
+	md.load(0)
+	return md
+}
+
+// speedLabel is the clock as shown in the header: "1 Hz", "2 kHz", "1 MHz", "MAX".
+func (m Model) speedLabel() string {
+	hz := speeds[m.speed]
+	switch {
+	case hz == 0:
+		return "MAX"
+	case hz >= 1_000_000:
+		return fmt.Sprintf("%d MHz", hz/1_000_000)
+	case hz >= 1_000:
+		return fmt.Sprintf("%d kHz", hz/1_000)
+	}
+	return fmt.Sprintf("%d Hz", hz)
+}
+
+// runFrame runs one frame's worth of instructions, never longer than runBudget.
+func (m *Model) runFrame() {
+	hz := speeds[m.speed]
+	owed := -1 // MAX: run until the budget is spent
+	if hz > 0 {
+		m.acc += hz
+		owed = m.acc / fps
+		m.acc -= owed * fps
+	}
+	start := time.Now()
+	for owed != 0 && !m.mach.State().Halted && time.Since(start) < runBudget {
+		n := runChunk
+		if owed > 0 && owed < n {
+			n = owed
+		}
+		ran := m.mach.Run(n)
+		if owed > 0 {
+			owed -= n
+		}
+		if ran < n {
+			break // halted or faulted
+		}
+	}
+}
+
+// measureIPS updates the instructions-per-second readout once a second.
+func (m *Model) measureIPS(now time.Time) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cyc := m.mach.State().Cycles
+	if m.ipsFrom.IsZero() || cyc < m.ipsCount {
+		m.ipsFrom, m.ipsCount = now, cyc
+		return
+	}
+	if d := now.Sub(m.ipsFrom); d >= time.Second {
+		m.ips = int(float64(cyc-m.ipsCount) / d.Seconds())
+		m.ipsFrom, m.ipsCount = now, cyc
+	}
+}
+
+// load assembles program i and loads it into a freshly reset machine.
+func (m *Model) load(i int) {
+	if i < 0 || i >= len(m.progs) {
+		m.mach.Reset()
+		return
+	}
+	m.cur = i
+	m.install(m.progs[i].Src, m.assemble(m.progs[i].Src))
+}
+
+// install shows src in the source pane and puts the assembled program
+// into a freshly reset machine.
+func (m *Model) install(src string, p asm.Program) {
+	m.srcLine = strings.Split(strings.TrimRight(src, "\n"), "\n")
+	m.prog = p
+	m.acc = 0
+	m.mach.Reset()
+	if len(p.Errors) == 0 && len(p.Words) > 0 {
+		m.mach.Load(p.Words, 0)
+	}
+}
+
+func (m Model) Init() tea.Cmd { return tick() }
+
+func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.w, m.h = msg.Width, msg.Height
+		m.sizeEditor()
+	case tea.KeyMsg:
+		k := msg.String()
+		switch {
+		case k == "ctrl+c":
+			return m, tea.Quit
+		case m.booting: // any key skips the boot screen
+			m.booting = false
+			return m, nil
+		case m.help: // any key closes help
+			m.help = false
+			return m, nil
+		case m.editing:
+			return m.updateEditor(msg)
+		}
+		switch k {
+		case "q":
+			return m, tea.Quit
+		case "e":
+			m.startEditing()
+		case "?":
+			m.help = true
+		case "p":
+			if len(m.progs) > 0 {
+				m.load((m.cur + 1) % len(m.progs))
+			}
+		case " ":
+			m.running = !m.running
+		case "+", "=":
+			m.speed = min(m.speed+1, len(speeds)-1)
+		case "-", "_":
+			m.speed = max(m.speed-1, 0)
+		case "r":
+			m.load(m.cur)
+		case "s":
+			// Paused: single-step. Running: it's the WASD "down" key.
+			if !m.running {
+				m.mach.Step()
+			} else {
+				m.mach.SetKey(keyDown)
+			}
+		default:
+			if code, ok := gameKeys[k]; ok {
+				m.mach.SetKey(code)
+			}
+		}
+	case tickMsg:
+		switch {
+		case m.booting:
+			m.bootStep()
+		case m.running:
+			m.mach.Tick()
+			m.runFrame()
+		default:
+			m.mach.Tick()
+		}
+		m.mach.State().Heat.Decay(heatDecayFrame)
+		m.measureIPS(time.Time(msg))
+		return m, tick()
+	}
+	return m, nil
+}
+
+// KEY port codes (ISA §4.4).
+const (
+	keyUp uint16 = iota + 1
+	keyRight
+	keyDown
+	keyLeft
+	keyEnter
+)
+
+var gameKeys = map[string]uint16{
+	"up": keyUp, "w": keyUp,
+	"right": keyRight, "d": keyRight,
+	"down": keyDown,
+	"left": keyLeft, "a": keyLeft,
+	"enter": keyEnter,
+}
+
+// ---------------------------------------------------------------- views
+
+func (m Model) View() string {
+	switch {
+	case m.w <= 0 || m.h <= 0:
+		return ""
+	case m.w < compactW || m.h < compactH:
+		return m.viewResize()
+	case m.booting:
+		return m.viewBoot()
+	}
+	full := m.w >= fullW && m.h >= fullH
+	bodyH := m.h - 2 // header + footer
+
+	var body string
+	if m.help {
+		body = lipgloss.Place(m.w, bodyH, lipgloss.Center, lipgloss.Center, m.paneHelp())
+	} else {
+		left := m.paneSource(m.leftW(), bodyH)
+		if m.editing {
+			left = m.paneEditor(m.leftW(), bodyH)
+		}
+		cols := []string{left, m.columnMiddle(bodyH)}
+		if full {
+			cols = append(cols, lipgloss.JoinVertical(lipgloss.Left,
+				m.paneMemory(rightW, memH),
+				m.paneDisasm(rightW, bodyH-memH)))
+		}
+		body = lipgloss.JoinHorizontal(lipgloss.Top, cols...)
+	}
+	return strings.Join([]string{m.header(), body, m.footer()}, "\n")
+}
+
+func (m Model) viewResize() string {
+	lines := []string{
+		m.st.title.Render("GIFT-16"),
+		"",
+		m.st.hi.Render("Please resize the terminal"),
+		m.st.fg.Render(fmt.Sprintf("to at least %d×%d (best %d×%d)", compactW, compactH, fullW, fullH)),
+		m.st.dim.Render(fmt.Sprintf("now %d×%d", m.w, m.h)),
+	}
+	if len(lines) > m.h {
+		lines = lines[len(lines)-m.h:] // keep the size line on very short terminals
+	}
+	for i, l := range lines {
+		lines[i] = ansi.Truncate(l, m.w, "")
+	}
+	return lipgloss.Place(m.w, m.h, lipgloss.Center, lipgloss.Center, strings.Join(lines, "\n"))
+}
+
+func (m Model) header() string {
+	s := m.mach.State()
+	state := m.st.ok.Render("▶ RUNNING")
+	switch {
+	case s.Fault != "":
+		state = m.st.err.Render("■ FAULT " + s.Fault)
+	case s.Halted:
+		state = m.st.err.Render("■ HALTED")
+	case !m.running:
+		state = m.st.hi.Render("❚❚ PAUSED")
+	}
+	left := m.st.title.Render(" ◆ GIFT-16 ") + m.st.dim.Render("│ ") + state
+	right := m.st.dim.Render("clock ") + m.st.hi.Render(m.speedLabel()) +
+		m.st.dim.Render("   instr ") + m.st.fg.Render(fmt.Sprintf("%d", s.Cycles)) +
+		m.st.dim.Render("   ") + m.st.fg.Render(humanIPS(m.ips)) + m.st.dim.Render(" IPS") +
+		m.st.dim.Render("   frame ") + m.st.fg.Render(fmt.Sprintf("%d", s.Frame)) + " "
+	gap := m.w - ansi.StringWidth(left) - ansi.StringWidth(right)
+	if gap < 1 {
+		return fit(left, m.w)
+	}
+	return left + strings.Repeat(" ", gap) + right
+}
+
+func (m Model) footer() string {
+	if m.editing {
+		return fit(" "+m.st.hi.Render("EDITING")+m.st.dim.Render(" · ctrl+s / F5 assemble + run · esc cancel · old program keeps running until it assembles"), m.w)
+	}
+	keys := []string{"space run/pause", "s step (paused)", "+/- speed", "←↑↓→/wasd play", "r reset", "p program", "e edit", "? help", "q quit"}
+	return fit(" "+m.st.dim.Render(strings.Join(keys, " · ")), m.w)
+}
+
+func (m Model) columnMiddle(h int) string {
+	return lipgloss.JoinVertical(lipgloss.Left,
+		m.paneDisplay(middleW, dispH),
+		m.paneRegisters(middleW, h-dispH))
+}
+
+func (m Model) paneSource(w, h int) string {
+	name := "SOURCE"
+	if m.cur < len(m.progs) {
+		name = m.progs[m.cur].Name
+	}
+	pcLine := m.prog.AddrToLine[m.mach.State().PC] // 0 = unknown
+	inner := h - 2
+	body := make([]string, 0, inner)
+	start := 0
+	if pcLine > inner/2 {
+		start = pcLine - inner/2
+	}
+	for i := start; i < len(m.srcLine) && len(body) < inner-1; i++ {
+		n := i + 1
+		num := fmt.Sprintf("%4d ", n)
+		if n == pcLine {
+			body = append(body, m.st.hiLine.Render(fit("▶"+num+m.srcLine[i], w-3)))
+			continue
+		}
+		body = append(body, m.st.dim.Render(" "+num)+m.st.fg.Render(m.srcLine[i]))
+	}
+	for len(body) < inner-1 {
+		body = append(body, "")
+	}
+	if n := len(m.prog.Errors); n > 0 {
+		body = append(body, m.st.err.Render(fmt.Sprintf("✗ %d errors", n)))
+	} else {
+		body = append(body, m.st.ok.Render(fmt.Sprintf("✓ %d words · 0 errors", len(m.prog.Words))))
+	}
+	return m.pane(name, body, w, h)
+}
+
+func (m Model) paneDisplay(w, h int) string {
+	s := m.mach.State()
+	grid := m.vramRows(s)
+	side := []string{
+		m.st.dim.Render("SCORE"), m.st.hi.Render(fmt.Sprintf("%03d", s.Mem[0x800])), "",
+		m.st.dim.Render("HIGH"), m.st.read.Render(fmt.Sprintf("%03d", s.Mem[0x801])), "",
+		m.st.dim.Render("LEN"), m.st.fg.Render(fmt.Sprintf("%d", s.Mem[0x802])),
+	}
+	body := make([]string, len(grid))
+	for i, row := range grid {
+		extra := ""
+		if i < len(side) {
+			extra = side[i]
+		}
+		body[i] = row + "   " + extra
+	}
+	return m.pane("DISPLAY 32×32 @0xC00", body, w, h)
+}
+
+func (m Model) paneRegisters(w, h int) string {
+	s := m.mach.State()
+	now, _ := cpu.Disassemble(s.Mem[:], s.PC)
+	reg := func(i int) string {
+		return m.st.dim.Render(fmt.Sprintf("R%d ", i)) + m.st.fg.Render(fmt.Sprintf("%04X", s.R[i]))
+	}
+	flag := func(on bool, n string) string {
+		if on {
+			return m.st.hi.Render("●" + n)
+		}
+		return m.st.dim.Render("○" + n)
+	}
+	body := []string{
+		m.st.hi.Render("NOW ") + m.st.dim.Render(fmt.Sprintf("0x%03X ", s.PC)) + m.st.fg.Render(now),
+		"",
+		reg(0) + "  " + reg(1) + "  " + reg(2) + "  " + reg(3),
+		reg(4) + "  " + reg(5) + "  " + reg(6) + "  " + reg(7),
+		m.st.dim.Render("PC ") + m.st.hi.Render(fmt.Sprintf("%04X", s.PC)) + "  " +
+			m.st.dim.Render("SP ") + m.st.fg.Render(fmt.Sprintf("%04X", s.SP)) + "  " +
+			m.st.dim.Render("FLAGS ") + flag(s.Z, "Z") + " " + flag(s.N, "N") + " " + flag(s.C, "C"),
+	}
+	return m.pane("REGISTERS", body, w, h)
+}
+
+func (m Model) paneMemory(w, h int) string {
+	body := m.memoryRows(m.mach.State())
+	legend := m.st.dim.Render("code ") + m.st.dim.Render("ram ") + m.st.dim.Render("i/o ") + m.st.dim.Render("vram   ") +
+		m.st.fetch.Render("● fetch ") + m.st.read.Render("● read ") + m.st.write.Render("● write")
+	body = append(body, legend)
+	return m.pane("MEMORY 4096 words · 64×64", body, w, h)
+}
+
+func (m Model) paneDisasm(w, h int) string {
+	s := m.mach.State()
+	body := make([]string, 0, h-2)
+	addr := disasmStart(s.Mem[:], s.PC, disasmBefore)
+	for len(body) < h-2 {
+		text, size := cpu.Disassemble(s.Mem[:], addr)
+		line := fmt.Sprintf("0x%03X  %04X  %s", addr, s.Mem[addr&0xFFF], text)
+		if addr == s.PC {
+			body = append(body, m.st.hi.Render("▶ "+line))
+		} else {
+			body = append(body, m.st.dim.Render("  "+line))
+		}
+		addr = (addr + uint16(max(size, 1))) & 0xFFF
+	}
+	return m.pane("DISASSEMBLY around PC", body, w, h)
+}
+
+const disasmBefore = 3 // instructions shown above the PC line
+
+// disasmStart finds where to begin decoding so that `before` instructions
+// come before pc. Instructions are 1–2 words, so it tries start points a few
+// words back and keeps the first one whose decoding lands exactly on pc.
+func disasmStart(mem []uint16, pc uint16, before int) uint16 {
+	for back := 2 * before; back > 0; back-- {
+		if int(pc) < back {
+			continue
+		}
+		a := pc - uint16(back)
+		var seen []uint16
+		for a < pc {
+			seen = append(seen, a)
+			_, size := cpu.Disassemble(mem, a)
+			a += uint16(max(size, 1))
+		}
+		if a == pc && len(seen) >= before {
+			return seen[len(seen)-before]
+		}
+	}
+	return pc
+}
+
+// humanIPS formats instructions/second: 950, 1.7k, 2.4M.
+func humanIPS(n int) string {
+	switch {
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.1fM", float64(n)/1e6)
+	case n >= 1_000:
+		return fmt.Sprintf("%.1fk", float64(n)/1e3)
+	}
+	return fmt.Sprintf("%d", n)
+}
+
+// pane draws a rounded box exactly w×h cells, title in the top border.
+// Every body line is clipped and padded so panes never wrap or overflow.
+func (m Model) pane(title string, body []string, w, h int) string {
+	if w < 4 || h < 2 {
+		return ""
+	}
+	bar := m.st.border.Render
+	t := fit(" "+title+" ", w-4)
+	top := bar("╭─") + m.st.title.Render(t) + bar(strings.Repeat("─", w-3-ansi.StringWidth(t))+"╮")
+	out := make([]string, 0, h)
+	out = append(out, top)
+	for i := 0; i < h-2; i++ {
+		line := ""
+		if i < len(body) {
+			line = body[i]
+		}
+		out = append(out, bar("│")+fit(" "+line, w-2)+bar("│"))
+	}
+	out = append(out, bar("╰"+strings.Repeat("─", w-2)+"╯"))
+	return strings.Join(out, "\n")
+}
+
+// fit clips s to exactly w terminal cells (ANSI-aware), padding with spaces.
+func fit(s string, w int) string {
+	if w <= 0 {
+		return ""
+	}
+	s = ansi.Truncate(s, w, "")
+	if pad := w - ansi.StringWidth(s); pad > 0 {
+		s += strings.Repeat(" ", pad)
+	}
+	return s
+}
