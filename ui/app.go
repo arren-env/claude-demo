@@ -70,6 +70,9 @@ type Model struct {
 	speed   int // index into speeds
 	acc     int // instructions owed, in 1/fps units (exact at slow clocks)
 
+	lastTick time.Time     // previous tick, to turn wall time into frames
+	frameAcc time.Duration // wall time not yet turned into a frame
+
 	ips      int // measured instructions per second
 	ipsFrom  time.Time
 	ipsCount uint64
@@ -134,8 +137,30 @@ func (m Model) speedLabel() string {
 	return fmt.Sprintf("%d Hz", hz)
 }
 
-// runFrame runs one frame's worth of instructions, never longer than runBudget.
-func (m *Model) runFrame() {
+// framesDue turns the time since the last tick into whole 1/60 s frames.
+// A tick without a timestamp (tests) counts as exactly one frame. After a
+// long stall at most maxCatchUp frames are run, the rest is dropped.
+func (m *Model) framesDue(now time.Time) int {
+	const frame = time.Second / fps
+	if now.IsZero() || m.lastTick.IsZero() {
+		m.lastTick = now
+		return 1
+	}
+	m.frameAcc += now.Sub(m.lastTick)
+	m.lastTick = now
+	n := int(m.frameAcc / frame)
+	m.frameAcc -= time.Duration(n) * frame
+	if n > maxCatchUp {
+		n, m.frameAcc = maxCatchUp, 0
+	}
+	return n
+}
+
+// maxCatchUp caps how many frames one tick may run to catch up.
+const maxCatchUp = 4
+
+// runFrame runs one frame's worth of instructions, stopping at deadline.
+func (m *Model) runFrame(deadline time.Time) {
 	hz := speeds[m.speed]
 	owed := -1 // MAX: run until the budget is spent
 	if hz > 0 {
@@ -143,8 +168,7 @@ func (m *Model) runFrame() {
 		owed = m.acc / fps
 		m.acc -= owed * fps
 	}
-	start := time.Now()
-	for owed != 0 && !m.mach.State().Halted && time.Since(start) < runBudget {
+	for owed != 0 && !m.mach.State().Halted && time.Now().Before(deadline) {
 		n := runChunk
 		if hz > 0 {
 			n = sampleChunk // small chunks so the profile gets enough PC samples
@@ -282,13 +306,21 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.bootStep()
 		case m.scr != scrGame:
 			m.stepPreview()
-		case m.running:
-			m.mach.Tick()
-			m.runFrame()
-			m.endFrame()
-			m.trackBest()
 		default:
-			m.mach.Tick()
+			// The game keeps real time: run as many 1/60 s frames as have
+			// passed, even if the terminal redraws less often than that.
+			deadline := time.Now().Add(runBudget)
+			for n := m.framesDue(time.Time(msg)); n > 0; n-- {
+				m.mach.Tick()
+				if m.running {
+					m.runFrame(deadline)
+					m.endFrame()
+					m.trackBest()
+				}
+				m.mach.State().Heat.Decay(heatDecayFrame)
+			}
+			m.measureIPS(time.Time(msg))
+			return m, tick()
 		}
 		m.mach.State().Heat.Decay(heatDecayFrame)
 		m.measureIPS(time.Time(msg))
