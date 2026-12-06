@@ -1,6 +1,12 @@
 // Package cpu is the GIFT-16 emulator (docs/ISA.md).
 package cpu
 
+import (
+	"fmt"
+
+	"gift16/isa"
+)
+
 // AccessKind says how a memory cell was touched.
 type AccessKind uint8
 
@@ -33,14 +39,131 @@ type CPU struct {
 	Cycles  uint64
 	Frame   uint16
 	Heat    Heat
+
+	tracing bool
+	trace   []Access
 }
 
-func New() *CPU                                   { return &CPU{} }
-func (c *CPU) Reset()                             {}
-func (c *CPU) Load(words []uint16, origin uint16) {}
-func (c *CPU) Step() []Access                     { return nil }
-func (c *CPU) Run(n int) int                      { return 0 }
-func (c *CPU) SetKey(k uint16)                    {}
-func (c *CPU) SetSeed(s uint16)                   {}
-func (c *CPU) Tick()                              {}
-func (c *CPU) State() *CPU                        { return c }
+const addrMask = isa.MemSize - 1
+
+// New returns a reset CPU.
+func New() *CPU {
+	c := &CPU{}
+	c.Reset()
+	return c
+}
+
+// Reset clears memory, registers, flags, counters and heat. Call Load afterwards.
+func (c *CPU) Reset() {
+	*c = CPU{trace: c.trace[:0]}
+	c.SP = isa.SPInit
+}
+
+// Load copies words into memory starting at origin (wrapping).
+func (c *CPU) Load(words []uint16, origin uint16) {
+	for i, v := range words {
+		c.Mem[(int(origin)+i)&addrMask] = v
+	}
+}
+
+// State returns the CPU itself so the UI can read it without copying.
+func (c *CPU) State() *CPU { return c }
+
+func (c *CPU) touch(a uint16, k AccessKind) {
+	switch k {
+	case Fetch:
+		c.Heat.Fetch[a] = 255
+	case Read:
+		c.Heat.Read[a] = 255
+	case Write:
+		c.Heat.Write[a] = 255
+	}
+	if c.tracing {
+		c.trace = append(c.trace, Access{a, k})
+	}
+}
+
+func (c *CPU) fetch() uint16 {
+	a := c.PC & addrMask
+	c.PC = (a + 1) & addrMask
+	c.touch(a, Fetch)
+	return c.Mem[a]
+}
+
+func (c *CPU) read(a uint16) uint16 {
+	a &= addrMask
+	c.touch(a, Read)
+	return c.Mem[a]
+}
+
+func (c *CPU) write(a, v uint16) {
+	a &= addrMask
+	c.touch(a, Write)
+	c.Mem[a] = v
+}
+
+// Step executes one instruction and returns the memory it touched.
+func (c *CPU) Step() []Access {
+	c.tracing, c.trace = true, c.trace[:0]
+	c.exec()
+	c.tracing = false
+	return append([]Access(nil), c.trace...)
+}
+
+// Run executes up to n instructions, stopping when halted. It returns the
+// number executed and does not allocate.
+func (c *CPU) Run(n int) int {
+	i := 0
+	for ; i < n && !c.Halted; i++ {
+		c.exec()
+	}
+	return i
+}
+
+func (c *CPU) exec() {
+	if c.Halted {
+		return
+	}
+	pc := c.PC
+	w := c.fetch()
+	code := uint8(w >> 8)
+	a, b := (w>>4)&7, w&7
+	op, ok := isa.ByCode(code)
+	if !ok {
+		c.fault(code, pc)
+		return
+	}
+	var imm uint16
+	if op.Size == 2 {
+		imm = c.fetch()
+	}
+	c.Cycles++
+	switch code {
+	case 0x00: // nop
+	case 0x01:
+		c.Halted = true
+	case 0x02:
+		c.R[a] = c.R[b]
+	case 0x03:
+		c.R[a] = imm
+	case 0x04:
+		c.R[a] = c.read(imm)
+	case 0x05:
+		c.R[a] = c.read(c.R[b] + imm)
+	case 0x06:
+		c.write(imm, c.R[b])
+	case 0x07:
+		c.write(c.R[a]+imm, c.R[b])
+	default:
+		c.fault(code, pc)
+	}
+}
+
+func (c *CPU) fault(code uint8, pc uint16) {
+	c.Halted = true
+	c.Fault = fmt.Sprintf("illegal opcode 0x%02X at 0x%03X", code, pc)
+}
+
+func (c *CPU) SetKey(k uint16)  {}
+func (c *CPU) SetSeed(s uint16) {}
+func (c *CPU) Tick()            {}
