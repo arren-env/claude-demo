@@ -14,7 +14,7 @@ import (
 // Rendered cells are cached, since only 16×16 combinations exist.
 func (m Model) pixelPair(top, bottom uint8) string {
 	key := [2]uint8{top & 15, bottom & 15}
-	if s, ok := pixelCache[key]; ok {
+	if s, ok := m.cache.pixel[key]; ok {
 		return s
 	}
 	p := m.th.Palette
@@ -25,11 +25,21 @@ func (m Model) pixelPair(top, bottom uint8) string {
 		ch = "▀"
 	}
 	s := st.Render(ch)
-	pixelCache[key] = s
+	m.cache.pixel[key] = s
 	return s
 }
 
-var pixelCache = map[[2]uint8]string{}
+// renderCache holds rendered cells for one Model. It belongs to the model
+// (not the package) so a colour-profile change or a new theme never reuses
+// cells rendered for another one.
+type renderCache struct {
+	pixel map[[2]uint8]string
+	mem   map[[2]cellLook]string
+}
+
+func newRenderCache() *renderCache {
+	return &renderCache{pixel: map[[2]uint8]string{}, mem: map[[2]cellLook]string{}}
+}
 
 // vramRows renders the 32×32 VRAM as 16 rows of 32 half-block cells.
 func (m Model) vramRows(s *cpu.CPU) []string {

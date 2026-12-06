@@ -57,18 +57,16 @@ func (m Model) cellColour(c cellLook) string {
 	return lerp(base, heat, float64(c.level)/float64(heatLevels-1)).hex()
 }
 
-var memCache = map[[2]cellLook]string{}
-
 func (m Model) memPair(top, bot cellLook) string {
 	key := [2]cellLook{top, bot}
-	if s, ok := memCache[key]; ok {
+	if s, ok := m.cache.mem[key]; ok {
 		return s
 	}
 	s := lipgloss.NewStyle().
 		Foreground(lipgloss.Color(m.cellColour(top))).
 		Background(lipgloss.Color(m.cellColour(bot))).
 		Render("▀")
-	memCache[key] = s
+	m.cache.mem[key] = s
 	return s
 }
 

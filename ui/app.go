@@ -41,9 +41,15 @@ const (
 	memH    = 35 // 32 half-block rows + legend + border
 
 	fps            = 60
-	stepsPerFrame  = 34 // ≈ 2 kHz until P3.5 adds the speed control
 	heatDecayFrame = 12
+	runBudget      = 10 * time.Millisecond // max CPU time per frame (plan §6)
+	runChunk       = 4096                  // instructions per Run call inside the budget
 )
+
+// speeds are the clock steps for +/- (Hz); 0 means MAX (as fast as the budget allows).
+var speeds = []int{1, 2, 5, 10, 30, 100, 300, 1_000, 2_000, 3_000, 10_000, 30_000, 100_000, 300_000, 1_000_000, 0}
+
+const defaultSpeed = 8 // 2 kHz
 
 type tickMsg time.Time
 
@@ -61,17 +67,79 @@ type Model struct {
 
 	w, h    int
 	running bool
+	speed   int // index into speeds
+	acc     int // instructions owed, in 1/fps units (exact at slow clocks)
 
-	th Theme
-	st styles
+	ips      int // measured instructions per second
+	ipsFrom  time.Time
+	ipsCount uint64
+
+	th    Theme
+	st    styles
+	cache *renderCache
 }
 
 // New builds the UI around a machine and the list of bundled programs.
 func New(m Machine, progs []Program) tea.Model {
-	md := Model{mach: m, progs: progs, running: true, th: GiftPhosphor}
+	md := Model{mach: m, progs: progs, running: true, speed: defaultSpeed, th: GiftPhosphor, cache: newRenderCache()}
 	md.st = newStyles(md.th)
 	md.load(0)
 	return md
+}
+
+// speedLabel is the clock as shown in the header: "1 Hz", "2 kHz", "1 MHz", "MAX".
+func (m Model) speedLabel() string {
+	hz := speeds[m.speed]
+	switch {
+	case hz == 0:
+		return "MAX"
+	case hz >= 1_000_000:
+		return fmt.Sprintf("%d MHz", hz/1_000_000)
+	case hz >= 1_000:
+		return fmt.Sprintf("%d kHz", hz/1_000)
+	}
+	return fmt.Sprintf("%d Hz", hz)
+}
+
+// runFrame runs one frame's worth of instructions, never longer than runBudget.
+func (m *Model) runFrame() {
+	hz := speeds[m.speed]
+	owed := -1 // MAX: run until the budget is spent
+	if hz > 0 {
+		m.acc += hz
+		owed = m.acc / fps
+		m.acc -= owed * fps
+	}
+	start := time.Now()
+	for owed != 0 && !m.mach.State().Halted && time.Since(start) < runBudget {
+		n := runChunk
+		if owed > 0 && owed < n {
+			n = owed
+		}
+		ran := m.mach.Run(n)
+		if owed > 0 {
+			owed -= n
+		}
+		if ran < n {
+			break // halted or faulted
+		}
+	}
+}
+
+// measureIPS updates the instructions-per-second readout once a second.
+func (m *Model) measureIPS(now time.Time) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cyc := m.mach.State().Cycles
+	if m.ipsFrom.IsZero() || cyc < m.ipsCount {
+		m.ipsFrom, m.ipsCount = now, cyc
+		return
+	}
+	if d := now.Sub(m.ipsFrom); d >= time.Second {
+		m.ips = int(float64(cyc-m.ipsCount) / d.Seconds())
+		m.ipsFrom, m.ipsCount = now, cyc
+	}
 }
 
 // load assembles program i and loads it into a freshly reset machine.
@@ -95,21 +163,57 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.w, m.h = msg.Width, msg.Height
 	case tea.KeyMsg:
-		switch msg.String() {
+		switch k := msg.String(); k {
 		case "q", "ctrl+c":
 			return m, tea.Quit
 		case " ":
 			m.running = !m.running
+		case "+", "=":
+			m.speed = min(m.speed+1, len(speeds)-1)
+		case "-", "_":
+			m.speed = max(m.speed-1, 0)
+		case "r":
+			m.load(m.cur)
+			m.acc = 0
+		case "s":
+			// Paused: single-step. Running: it's the WASD "down" key.
+			if !m.running {
+				m.mach.Step()
+			} else {
+				m.mach.SetKey(keyDown)
+			}
+		default:
+			if code, ok := gameKeys[k]; ok {
+				m.mach.SetKey(code)
+			}
 		}
 	case tickMsg:
 		m.mach.Tick()
-		if m.running && !m.mach.State().Halted {
-			m.mach.Run(stepsPerFrame)
+		if m.running {
+			m.runFrame()
 		}
 		m.mach.State().Heat.Decay(heatDecayFrame)
+		m.measureIPS(time.Time(msg))
 		return m, tick()
 	}
 	return m, nil
+}
+
+// KEY port codes (ISA §4.4).
+const (
+	keyUp uint16 = iota + 1
+	keyRight
+	keyDown
+	keyLeft
+	keyEnter
+)
+
+var gameKeys = map[string]uint16{
+	"up": keyUp, "w": keyUp,
+	"right": keyRight, "d": keyRight,
+	"down": keyDown,
+	"left": keyLeft, "a": keyLeft,
+	"enter": keyEnter,
 }
 
 // ---------------------------------------------------------------- views
@@ -173,8 +277,9 @@ func (m Model) header() string {
 		state = m.st.hi.Render("❚❚ PAUSED")
 	}
 	left := m.st.title.Render(" ◆ GIFT-16 ") + m.st.dim.Render("│ ") + state
-	right := m.st.dim.Render("clock ") + m.st.fg.Render(fmt.Sprintf("%d Hz", stepsPerFrame*fps)) +
+	right := m.st.dim.Render("clock ") + m.st.hi.Render(m.speedLabel()) +
 		m.st.dim.Render("   instr ") + m.st.fg.Render(fmt.Sprintf("%d", s.Cycles)) +
+		m.st.dim.Render("   ") + m.st.fg.Render(humanIPS(m.ips)) + m.st.dim.Render(" IPS") +
 		m.st.dim.Render("   frame ") + m.st.fg.Render(fmt.Sprintf("%d", s.Frame)) + " "
 	gap := m.w - ansi.StringWidth(left) - ansi.StringWidth(right)
 	if gap < 1 {
@@ -184,7 +289,7 @@ func (m Model) header() string {
 }
 
 func (m Model) footer() string {
-	keys := []string{"space run/pause", "s step", "+/- speed", "r reset", "p program", "e edit", "? help", "q quit"}
+	keys := []string{"space run/pause", "s step (paused)", "+/- speed", "←↑↓→/wasd play", "r reset", "p program", "e edit", "? help", "q quit"}
 	return fit(" "+m.st.dim.Render(strings.Join(keys, " · ")), m.w)
 }
 
@@ -279,8 +384,8 @@ func (m Model) paneMemory(w, h int) string {
 
 func (m Model) paneDisasm(w, h int) string {
 	s := m.mach.State()
-	addr := s.PC
 	body := make([]string, 0, h-2)
+	addr := disasmStart(s.Mem[:], s.PC, disasmBefore)
 	for len(body) < h-2 {
 		text, size := cpu.Disassemble(s.Mem[:], addr)
 		line := fmt.Sprintf("0x%03X  %04X  %s", addr, s.Mem[addr&0xFFF], text)
@@ -289,12 +394,44 @@ func (m Model) paneDisasm(w, h int) string {
 		} else {
 			body = append(body, m.st.dim.Render("  "+line))
 		}
-		if size < 1 {
-			size = 1
-		}
-		addr = (addr + uint16(size)) & 0xFFF
+		addr = (addr + uint16(max(size, 1))) & 0xFFF
 	}
-	return m.pane("DISASSEMBLY at PC", body, w, h)
+	return m.pane("DISASSEMBLY around PC", body, w, h)
+}
+
+const disasmBefore = 3 // instructions shown above the PC line
+
+// disasmStart finds where to begin decoding so that `before` instructions
+// come before pc. Instructions are 1–2 words, so it tries start points a few
+// words back and keeps the first one whose decoding lands exactly on pc.
+func disasmStart(mem []uint16, pc uint16, before int) uint16 {
+	for back := 2 * before; back > 0; back-- {
+		if int(pc) < back {
+			continue
+		}
+		a := pc - uint16(back)
+		var seen []uint16
+		for a < pc {
+			seen = append(seen, a)
+			_, size := cpu.Disassemble(mem, a)
+			a += uint16(max(size, 1))
+		}
+		if a == pc && len(seen) >= before {
+			return seen[len(seen)-before]
+		}
+	}
+	return pc
+}
+
+// humanIPS formats instructions/second: 950, 1.7k, 2.4M.
+func humanIPS(n int) string {
+	switch {
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.1fM", float64(n)/1e6)
+	case n >= 1_000:
+		return fmt.Sprintf("%.1fk", float64(n)/1e3)
+	}
+	return fmt.Sprintf("%d", n)
 }
 
 // pane draws a rounded box exactly w×h cells, title in the top border.
