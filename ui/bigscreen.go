@@ -10,37 +10,43 @@ import (
 	"gift16/isa"
 )
 
-// Big game screen (z): the 32×32 display drawn at twice the size (every
-// pixel 2 columns × 1 row, so it stays square) with a slim side panel for
-// the score, controls, CPU state, a mini memory map and the busiest code.
+// Board view (z): the game board fills the left half of the screen, drawn
+// as large as fits with square pixels (s columns × s half-rows per pixel),
+// and the right half shows the score, controls, CPU state, a memory map and
+// the busiest code. z switches to the full developer view and back.
 
-const (
-	bigGridW = 64           // 32 pixels × 2 columns
-	bigGridH = 32           // 32 pixels × 1 row
-	bigDispW = bigGridW + 3 // pane border + left padding
-)
+// WithBigScreen starts games in the board view (cmd/gift16 uses it).
+func WithBigScreen() Option { return func(m *Model) { m.big = true } }
 
-// bigPixel is one VRAM pixel at 2× size: two full blocks in its colour.
-func (m Model) bigPixel(c uint8) string {
-	c &= 15
-	if s, ok := m.cache.big[c]; ok {
-		return s
-	}
-	s := lipgloss.NewStyle().Foreground(lipgloss.Color(m.th.Palette[c])).Render("██")
-	m.cache.big[c] = s
-	return s
+// boardW is the width of the board pane: exactly the left half.
+func (m Model) boardW() int { return m.w / 2 }
+
+// boardScale is how many columns (and half-rows) each pixel gets: the
+// largest that fits inside the board pane, at least 1.
+func (m Model) boardScale() int {
+	bodyH := m.h - 2
+	return max(1, min((m.boardW()-3)/32, 2*(bodyH-2)/32))
 }
 
-// bigVRAMRows renders VRAM as 32 rows of 64 cells.
-func (m Model) bigVRAMRows(s *cpu.CPU) []string {
-	rows := make([]string, bigGridH)
+// bigVRAMRows renders VRAM with each pixel scale columns wide and scale
+// half-rows tall, using ▀ (top half fg, bottom half bg) so odd scales work.
+func (m Model) bigVRAMRows(s *cpu.CPU, scale int) []string {
+	scale = max(scale, 1)
+	halfRows := 32 * scale
+	rows := make([]string, (halfRows+1)/2)
 	var b strings.Builder
-	for y := 0; y < bigGridH; y++ {
-		b.Reset()
-		for x := 0; x < 32; x++ {
-			b.WriteString(m.bigPixel(uint8(s.Mem[int(isa.VRAM)+y*32+x])))
+	px := func(hr, col int) uint8 {
+		if hr >= halfRows {
+			return 0
 		}
-		rows[y] = b.String()
+		return uint8(s.Mem[int(isa.VRAM)+(hr/scale)*32+col/scale])
+	}
+	for r := range rows {
+		b.Reset()
+		for c := 0; c < 32*scale; c++ {
+			b.WriteString(m.pixelPair(px(2*r, c), px(2*r+1, c)))
+		}
+		rows[r] = b.String()
 	}
 	return rows
 }
@@ -85,31 +91,37 @@ func (m Model) miniMemoryRows(s *cpu.CPU, cols, rows int) []string {
 	return out
 }
 
-// viewBig is the body of the big game screen.
+// viewBig is the body of the board view: board left half, panels right half.
 func (m Model) viewBig(bodyH int) string {
 	s := m.mach.State()
-
-	grid := m.bigVRAMRows(s)
+	bw := m.boardW()
+	scale := m.boardScale()
+	grid := m.bigVRAMRows(s, scale)
+	gridW := 32 * scale
+	padL := strings.Repeat(" ", max((bw-3-gridW)/2, 0)) // centre horizontally
 	body := make([]string, 0, bodyH-2)
-	for i := 0; i < (bodyH-2-bigGridH)/2; i++ { // centre vertically
+	for i := 0; i < (bodyH-2-len(grid))/2; i++ { // centre vertically
 		body = append(body, "")
 	}
-	body = append(body, grid...)
+	for _, r := range grid {
+		body = append(body, padL+r)
+	}
 	name := ""
 	if m.cur < len(m.progs) {
 		name = m.progs[m.cur].Name
 	}
-	screen := m.pane("SCREEN 32×32 · 2× · "+name, body, bigDispW, bodyH)
+	board := m.pane(fmt.Sprintf("BOARD %d× · %s", scale, name), body, bw, bodyH)
 
-	sideW := m.w - bigDispW // side panel takes the rest of the width
-	gameH, cpuH, actH := 9, 5, 7
+	sideW := m.w - bw
+	gameH, cpuH := 9, 6
+	actH := max(7, bodyH/4)
 	memH := bodyH - gameH - cpuH - actH
 	side := lipgloss.JoinVertical(lipgloss.Left,
 		m.paneBigGame(sideW, gameH),
 		m.paneBigCPU(sideW, cpuH),
 		m.paneBigMemory(sideW, memH),
 		m.paneBigActivity(sideW, actH))
-	return lipgloss.JoinHorizontal(lipgloss.Top, screen, side)
+	return lipgloss.JoinHorizontal(lipgloss.Top, board, side)
 }
 
 func (m Model) paneBigGame(w, h int) string {
@@ -128,7 +140,7 @@ func (m Model) paneBigGame(w, h int) string {
 		k("←↑↓→ wasd", "move"),
 		k("enter", "start / restart"),
 		k("space", "pause   "+m.st.dim.Render("+/- clock speed")),
-		k("z", "full view "+m.st.dim.Render("(source, registers, memory)")),
+		k("z", "developer view "+m.st.dim.Render("(source, disassembly, full memory)")),
 		k("? q", "help · quit"),
 	}
 	return m.pane("GAME", body, w, h)
@@ -150,6 +162,7 @@ func (m Model) paneBigCPU(w, h int) string {
 		m.st.dim.Render("clock ") + m.st.hi.Render(m.speedLabel()) + m.st.dim.Render("   ") +
 			m.st.fg.Render(humanIPS(m.ips)) + m.st.dim.Render(" IPS   instr ") + m.st.fg.Render(fmt.Sprint(s.Cycles)),
 		in,
+		m.bigRegs(),
 		m.st.dim.Render("PC ") + m.st.hi.Render(fmt.Sprintf("%04X", s.PC)) + m.st.dim.Render("  SP ") +
 			m.st.fg.Render(fmt.Sprintf("%04X", s.SP)) + "  " + flag(s.Z, "Z") + " " + flag(s.N, "N") + " " + flag(s.C, "C"),
 	}
@@ -158,7 +171,7 @@ func (m Model) paneBigCPU(w, h int) string {
 
 func (m Model) paneBigMemory(w, h int) string {
 	cols := min(w-3, 64)
-	rows := min(max(h-3, 1), 16)
+	rows := min(max(h-3, 1), 32) // up to one word per cell on tall screens
 	body := m.miniMemoryRows(m.mach.State(), cols, rows)
 	per := (isa.MemSize + cols*rows*2 - 1) / (cols * rows * 2)
 	body = append(body, m.st.fetch.Render("● fetch ")+m.st.read.Render("● read ")+m.st.write.Render("● write")+
@@ -180,4 +193,14 @@ func (m Model) paneBigActivity(w, h int) string {
 		body = append(body, m.st.dim.Render("collecting samples…"))
 	}
 	return m.pane("BUSIEST CODE · last second", body, w, h)
+}
+
+// bigRegs is R0–R7 on one line for the board view's CPU pane.
+func (m Model) bigRegs() string {
+	st := m.mach.State()
+	var parts []string
+	for i, r := range st.R {
+		parts = append(parts, m.st.dim.Render(fmt.Sprintf("R%d ", i))+m.st.fg.Render(fmt.Sprintf("%04X", r)))
+	}
+	return strings.Join(parts, " ")
 }
