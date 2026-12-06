@@ -216,6 +216,8 @@ func (m *Model) load(i int) {
 // install shows src in the source pane and puts the assembled program
 // into a freshly reset machine.
 func (m *Model) install(src string, p asm.Program) {
+	// A carriage return in the source pane moves the terminal cursor mid-row.
+	src = strings.ReplaceAll(src, "\r\n", "\n")
 	m.srcLine = strings.Split(strings.TrimRight(src, "\n"), "\n")
 	m.prog = p
 	m.prof = buildProfile(p)
