@@ -67,7 +67,10 @@ func TestSourceFollowsPC(t *testing.T) {
 	md.srcLine = src
 	md.prog = asm.Program{Words: make([]uint16, 400), AddrToLine: map[uint16]int{0x146: 237}}
 	md.mach.State().PC = 0x146
-	v := ansi.Strip(md.paneSource(40, 30))
+	md.running = false // paused: follow the exact PC line
+	md.h = 35          // body 33 → pane 33 rows, like paneSource(40, 33)
+	md.scrollSource()
+	v := ansi.Strip(md.paneSource(40, 33))
 	if !strings.Contains(v, "▶ 237 line237") {
 		t.Errorf("line 237 should be marked ▶ and visible:\n%s", v)
 	}

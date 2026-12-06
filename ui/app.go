@@ -78,6 +78,9 @@ type Model struct {
 	assemble  func(string) asm.Program
 	startName string // program to show first (WithStartProgram)
 
+	prof   profile // where the CPU spends its time (activity pane, hot lines)
+	srcTop int     // first source line shown (0-based); moves only when needed
+
 	booting   bool // fake BIOS screen before the machine starts
 	bootFrame int
 	help      bool // keys overlay
@@ -139,10 +142,14 @@ func (m *Model) runFrame() {
 	start := time.Now()
 	for owed != 0 && !m.mach.State().Halted && time.Since(start) < runBudget {
 		n := runChunk
+		if hz > 0 {
+			n = sampleChunk // small chunks so the profile gets enough PC samples
+		}
 		if owed > 0 && owed < n {
 			n = owed
 		}
 		ran := m.mach.Run(n)
+		m.sample(m.mach.State().PC)
 		if owed > 0 {
 			owed -= n
 		}
@@ -183,6 +190,8 @@ func (m *Model) load(i int) {
 func (m *Model) install(src string, p asm.Program) {
 	m.srcLine = strings.Split(strings.TrimRight(src, "\n"), "\n")
 	m.prog = p
+	m.prof = buildProfile(p)
+	m.srcTop = 0
 	m.acc = 0
 	m.mach.Reset()
 	if len(p.Errors) == 0 && len(p.Words) > 0 {
@@ -193,6 +202,15 @@ func (m *Model) install(src string, p asm.Program) {
 func (m Model) Init() tea.Cmd { return tick() }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	next, cmd := m.update(msg)
+	if md, ok := next.(Model); ok {
+		md.scrollSource()
+		next = md
+	}
+	return next, cmd
+}
+
+func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.w, m.h = msg.Width, msg.Height
@@ -252,6 +270,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case m.running:
 			m.mach.Tick()
 			m.runFrame()
+			m.endFrame()
 		default:
 			m.mach.Tick()
 		}
@@ -385,10 +404,15 @@ func (m Model) footer() string {
 	return fit(" "+m.st.dim.Render(strings.Join(keys, " · ")), m.w)
 }
 
+// regsH is the registers pane height (5 lines + border); the rest of the
+// middle column below it is the activity pane.
+const regsH = 7
+
 func (m Model) columnMiddle(h int) string {
 	return lipgloss.JoinVertical(lipgloss.Left,
 		m.paneDisplay(middleW, dispH),
-		m.paneRegisters(middleW, h-dispH))
+		m.paneRegisters(middleW, regsH),
+		m.paneActivity(middleW, h-dispH-regsH))
 }
 
 func (m Model) paneSource(w, h int) string {
@@ -396,21 +420,24 @@ func (m Model) paneSource(w, h int) string {
 	if m.cur < len(m.progs) {
 		name = m.progs[m.cur].Name
 	}
+	exact := m.traceExact()
 	pcLine := m.prog.AddrToLine[m.mach.State().PC] // 0 = unknown
+	heat := &m.mach.State().Heat.Fetch
 	inner := h - 2
 	body := make([]string, 0, inner)
-	start := 0
-	if pcLine > inner/2 {
-		start = pcLine - inner/2
-	}
+	start := min(m.srcTop, max(len(m.srcLine)-(inner-1), 0))
 	for i := start; i < len(m.srcLine) && len(body) < inner-1; i++ {
 		n := i + 1
 		num := fmt.Sprintf("%4d ", n)
-		if n == pcLine {
+		if exact && n == pcLine {
 			body = append(body, m.st.hiLine.Render(fit("▶"+num+m.srcLine[i], w-3)))
 			continue
 		}
-		body = append(body, m.st.dim.Render(" "+num)+m.st.fg.Render(m.srcLine[i]))
+		gutter := " "
+		if a, ok := m.prof.lineAddr[n]; ok && !exact && heat[a] > 0 {
+			gutter = m.hotMark(heat[a])
+		}
+		body = append(body, gutter+m.st.dim.Render(num)+m.st.fg.Render(m.srcLine[i]))
 	}
 	for len(body) < inner-1 {
 		body = append(body, "")
@@ -421,6 +448,14 @@ func (m Model) paneSource(w, h int) string {
 		body = append(body, m.st.ok.Render(fmt.Sprintf("✓ %d words · 0 errors", len(m.prog.Words))))
 	}
 	return m.pane(name, body, w, h)
+}
+
+// hotMark is the gutter glow for a line that ran recently: bright when it
+// just ran, fading as its fetch heat decays.
+func (m Model) hotMark(h uint8) string {
+	level := int(h) * (heatLevels - 1) / 255
+	c := lerp(parseHex(m.th.Dim), parseHex(m.th.Fetch), float64(level)/float64(heatLevels-1))
+	return lipgloss.NewStyle().Foreground(lipgloss.Color(c.hex())).Render("▌")
 }
 
 func (m Model) paneDisplay(w, h int) string {
@@ -455,7 +490,7 @@ func (m Model) paneRegisters(w, h int) string {
 		return m.st.dim.Render("○" + n)
 	}
 	body := []string{
-		m.st.hi.Render("NOW ") + m.st.dim.Render(fmt.Sprintf("0x%03X ", s.PC)) + m.st.fg.Render(now),
+		m.nowLine(now),
 		"",
 		reg(0) + "  " + reg(1) + "  " + reg(2) + "  " + reg(3),
 		reg(4) + "  " + reg(5) + "  " + reg(6) + "  " + reg(7),
@@ -474,21 +509,33 @@ func (m Model) paneMemory(w, h int) string {
 	return m.pane("MEMORY 4096 words · 64×64", body, w, h)
 }
 
+// paneDisasm decodes memory. Paused or slow it follows the exact PC (▶);
+// at speed it holds on the routine where most time goes, with the words
+// that ran recently glowing in the gutter, so it does not flicker.
 func (m Model) paneDisasm(w, h int) string {
 	s := m.mach.State()
-	body := make([]string, 0, h-2)
+	exact := m.traceExact()
+	title := "DISASSEMBLY around PC"
 	addr := disasmStart(s.Mem[:], s.PC, disasmBefore)
+	if top := m.topRoutines(1); !exact && len(top) > 0 {
+		addr = top[0].addr
+		title = "DISASSEMBLY · " + top[0].name
+	}
+	body := make([]string, 0, h-2)
 	for len(body) < h-2 {
 		text, size := cpu.Disassemble(s.Mem[:], addr)
 		line := fmt.Sprintf("0x%03X  %04X  %s", addr, s.Mem[addr&0xFFF], text)
-		if addr == s.PC {
+		switch {
+		case exact && addr == s.PC:
 			body = append(body, m.st.hi.Render("▶ "+line))
-		} else {
+		case !exact && s.Heat.Fetch[addr] > 0:
+			body = append(body, m.hotMark(s.Heat.Fetch[addr])+" "+m.st.fg.Render(line))
+		default:
 			body = append(body, m.st.dim.Render("  "+line))
 		}
 		addr = (addr + uint16(max(size, 1))) & 0xFFF
 	}
-	return m.pane("DISASSEMBLY around PC", body, w, h)
+	return m.pane(title, body, w, h)
 }
 
 const disasmBefore = 3 // instructions shown above the PC line
@@ -558,4 +605,15 @@ func fit(s string, w int) string {
 		s += strings.Repeat(" ", pad)
 	}
 	return s
+}
+
+// nowLine is the register pane's first line: the exact instruction when you
+// can follow it, otherwise the routine the CPU is busy in (no flicker).
+func (m Model) nowLine(now string) string {
+	s := m.mach.State()
+	if top := m.topRoutines(1); !m.traceExact() && len(top) > 0 {
+		return m.st.hi.Render("IN  ") + m.st.fg.Render(top[0].name) +
+			m.st.dim.Render(fmt.Sprintf(" · %.0f%% of the time", top[0].share*100))
+	}
+	return m.st.hi.Render("NOW ") + m.st.dim.Render(fmt.Sprintf("0x%03X ", s.PC)) + m.st.fg.Render(now)
 }

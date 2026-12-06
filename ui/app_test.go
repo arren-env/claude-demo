@@ -22,7 +22,8 @@ func view(m tea.Model) string { return ansi.Strip(m.View()) }
 
 func TestFullLayoutShowsMemory(t *testing.T) {
 	v := view(resize(newTestModel(), 160, 45))
-	for _, want := range []string{"GIFT-16", "DISPLAY", "MEMORY", "DISASSEMBLY", "REGISTERS"} {
+	// Running at full speed the right column explains activity; paused it disassembles.
+	for _, want := range []string{"GIFT-16", "DISPLAY", "MEMORY", "ACTIVITY", "DISASSEMBLY", "REGISTERS"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("160x45 view missing %q", want)
 		}

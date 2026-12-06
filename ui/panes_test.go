@@ -154,6 +154,7 @@ func TestRegistersShowHex(t *testing.T) {
 func TestDisassemblyAroundPC(t *testing.T) {
 	mach := newMockCPU()
 	md := testModel(mach)
+	md.running = false      // paused: disassemble around the exact PC
 	mach.State().PC = 0x010 // memory is all nop (size 1)
 	v := ansi.Strip(md.paneDisasm(rightW, 10))
 	lines := strings.Split(v, "\n")
