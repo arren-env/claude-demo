@@ -92,6 +92,7 @@ type Model struct {
 	booting   bool // fake BIOS screen before the machine starts
 	bootFrame int
 	help      bool // keys overlay
+	big       bool // big game screen (z): 2× display, compact side panel
 
 	th    Theme
 	st    styles
@@ -289,6 +290,8 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.startEditing()
 		case "?":
 			m.help = true
+		case "z":
+			m.big = !m.big
 		case "p":
 			if len(m.progs) > 0 {
 				m.trackBest()
@@ -408,6 +411,8 @@ func (m Model) View() string {
 	var body string
 	if m.help {
 		body = lipgloss.Place(m.w, bodyH, lipgloss.Center, lipgloss.Center, m.paneHelp())
+	} else if m.big && !m.editing {
+		body = m.viewBig(bodyH)
 	} else {
 		left := m.paneSource(m.leftW(), bodyH)
 		if m.editing {
@@ -474,7 +479,10 @@ func (m Model) footer() string {
 	if m.editing {
 		return fit(" "+m.st.hi.Render("EDITING")+m.st.dim.Render(" · ctrl+s / F5 assemble + run · esc cancel · old program keeps running until it assembles"), m.w)
 	}
-	keys := []string{"space run/pause", "s step (paused)", "+/- speed", "←↑↓→/wasd play", "r reset", "p program", "e edit", "? help", "q quit"}
+	keys := []string{"z big screen", "space run/pause", "s step (paused)", "+/- speed", "←↑↓→/wasd play", "r reset", "p program", "e edit", "? help", "q quit"}
+	if m.big {
+		keys = []string{"z full view", "←↑↓→/wasd play", "enter restart", "space pause", "+/- speed", "r reset", "p program", "? help", "q quit"}
+	}
 	if m.launcher {
 		keys = append([]string{"m menu"}, keys...)
 	}
