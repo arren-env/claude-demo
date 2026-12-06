@@ -75,6 +75,7 @@ type Model struct {
 	ipsCount uint64
 
 	editorState
+	launcherState
 	assemble  func(string) asm.Program
 	startName string // program to show first (WithStartProgram)
 
@@ -110,6 +111,9 @@ func New(m Machine, progs []Program, opts ...Option) tea.Model {
 		}
 	}
 	md.load(start)
+	if md.launcher {
+		md.setupLauncher()
+	}
 	return md
 }
 
@@ -198,7 +202,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.w, m.h = msg.Width, msg.Height
 		m.sizeEditor()
 	case tea.KeyMsg:
-		if msg.Type == tea.KeyRunes && len(msg.Runes) > 1 && !msg.Paste && !m.editing {
+		if msg.Type == tea.KeyRunes && len(msg.Runes) > 1 && !msg.Paste && !m.editing && !(m.scr == scrName && !m.booting) {
 			return m.keyBurst(msg.Runes)
 		}
 		k := msg.String()
@@ -211,19 +215,28 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case m.help: // any key closes help
 			m.help = false
 			return m, nil
+		case m.scr == scrName:
+			return m.updateName(msg)
+		case m.scr == scrMenu:
+			return m.updateMenu(msg)
 		case m.editing:
 			return m.updateEditor(msg)
 		}
 		switch k {
 		case "q":
-			return m, tea.Quit
+			return m.quit()
+		case "m":
+			if m.launcher {
+				m.leaveGame()
+			}
 		case "e":
 			m.startEditing()
 		case "?":
 			m.help = true
 		case "p":
 			if len(m.progs) > 0 {
-				m.load((m.cur + 1) % len(m.progs))
+				m.trackBest()
+				m.play((m.cur + 1) % len(m.progs))
 			}
 		case " ":
 			m.running = !m.running
@@ -249,9 +262,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch {
 		case m.booting:
 			m.bootStep()
+		case m.scr != scrGame:
+			m.stepPreview()
 		case m.running:
 			m.mach.Tick()
 			m.runFrame()
+			m.trackBest()
 		default:
 			m.mach.Tick()
 		}
@@ -270,13 +286,13 @@ func (m Model) keyBurst(runes []rune) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 	for i, r := range runes {
 		cur := next.(Model)
-		if cur.editing {
+		if cur.editing || (cur.scr == scrName && !cur.booting) {
 			var cmd tea.Cmd
 			next, cmd = cur.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: runes[i:]})
 			return next, tea.Batch(append(cmds, cmd)...)
 		}
 		if r == 'q' && !cur.booting && !cur.help {
-			return cur, tea.Quit
+			return cur.quit()
 		}
 		var cmd tea.Cmd
 		next, cmd = cur.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
@@ -314,6 +330,12 @@ func (m Model) View() string {
 		return m.viewResize()
 	case m.booting:
 		return m.viewBoot()
+	case m.help && m.scr != scrGame:
+		return m.place(m.paneHelp())
+	case m.scr == scrName:
+		return m.viewName()
+	case m.scr == scrMenu:
+		return m.viewMenu()
 	}
 	full := m.w >= fullW && m.h >= fullH
 	bodyH := m.h - 2 // header + footer
@@ -366,6 +388,12 @@ func (m Model) header() string {
 		state = m.st.hi.Render("❚❚ PAUSED")
 	}
 	left := m.st.title.Render(" ◆ GIFT-16 ") + m.st.dim.Render("│ ") + state
+	if m.launcher && m.cur < len(m.progs) {
+		left += m.st.dim.Render(" │ player ") + m.st.hi.Render(m.cfg.Name)
+		if b, ok := m.cfg.Best[m.progs[m.cur].Name]; ok && !gameInfo(m.progs[m.cur]).NoScore {
+			left += m.st.dim.Render("  best ") + m.st.read.Render(fmt.Sprintf("%d", b))
+		}
+	}
 	right := m.st.dim.Render("clock ") + m.st.hi.Render(m.speedLabel()) +
 		m.st.dim.Render("   instr ") + m.st.fg.Render(fmt.Sprintf("%d", s.Cycles)) +
 		m.st.dim.Render("   ") + m.st.fg.Render(humanIPS(m.ips)) + m.st.dim.Render(" IPS") +
@@ -382,6 +410,9 @@ func (m Model) footer() string {
 		return fit(" "+m.st.hi.Render("EDITING")+m.st.dim.Render(" · ctrl+s / F5 assemble + run · esc cancel · old program keeps running until it assembles"), m.w)
 	}
 	keys := []string{"space run/pause", "s step (paused)", "+/- speed", "←↑↓→/wasd play", "r reset", "p program", "e edit", "? help", "q quit"}
+	if m.launcher {
+		keys = append([]string{"m menu"}, keys...)
+	}
 	return fit(" "+m.st.dim.Render(strings.Join(keys, " · ")), m.w)
 }
 
