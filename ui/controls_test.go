@@ -114,14 +114,15 @@ func TestStepWhilePausedRunsOneInstruction(t *testing.T) {
 
 func TestSpeedSteps(t *testing.T) {
 	m := asTea(testModel(newSpy()))
-	if got := m.(Model).speedLabel(); got != "2 kHz" {
-		t.Fatalf("default speed %q, want 2 kHz", got)
+	// Default must be fast enough for the real games (snake needs ~55 kHz).
+	if got := m.(Model).speedLabel(); got != "100 kHz" {
+		t.Fatalf("default speed %q, want 100 kHz", got)
 	}
-	if got := press(m, "+").(Model).speedLabel(); got != "3 kHz" {
-		t.Errorf("+ from 2 kHz = %q, want 3 kHz", got)
+	if got := press(m, "+").(Model).speedLabel(); got != "300 kHz" {
+		t.Errorf("+ from 100 kHz = %q, want 300 kHz", got)
 	}
-	if got := press(m, "-").(Model).speedLabel(); got != "1 kHz" {
-		t.Errorf("- from 2 kHz = %q, want 1 kHz", got)
+	if got := press(m, "-").(Model).speedLabel(); got != "30 kHz" {
+		t.Errorf("- from 100 kHz = %q, want 30 kHz", got)
 	}
 	slow := press(m, strings.Split(strings.Repeat("-", 30), "")...)
 	if got := slow.(Model).speedLabel(); got != "1 Hz" {
@@ -143,11 +144,11 @@ func TestOneHertzRunsOneInstructionPerSecond(t *testing.T) {
 	}
 }
 
-func TestTwoKilohertzRunsTwoThousandPerSecond(t *testing.T) {
+func TestDefaultSpeedRunsHundredThousandPerSecond(t *testing.T) {
 	sp := newSpy()
 	ticks(asTea(testModel(sp)), fps)
-	if sp.ran != 2000 {
-		t.Errorf("2 kHz for 60 frames ran %d, want 2000", sp.ran)
+	if sp.ran != 100_000 {
+		t.Errorf("100 kHz for 60 frames ran %d, want 100000", sp.ran)
 	}
 }
 
@@ -195,7 +196,7 @@ func TestResetReloadsProgram(t *testing.T) {
 func TestHeaderShowsSpeedAndIPS(t *testing.T) {
 	m := asTea(testModel(newSpy()))
 	v := ansi.Strip(m.View())
-	if !strings.Contains(v, "2 kHz") || !strings.Contains(v, "IPS") {
+	if !strings.Contains(v, "100 kHz") || !strings.Contains(v, "IPS") {
 		t.Errorf("header should show clock and IPS:\n%s", strings.SplitN(v, "\n", 2)[0])
 	}
 }
@@ -206,8 +207,8 @@ func TestKeyBurstIsHandledKeyByKey(t *testing.T) {
 	sp := newSpy()
 	m := asTea(testModel(sp))
 	m, _ = m.Update(bt.KeyMsg{Type: bt.KeyRunes, Runes: []rune("+++")})
-	if got := m.(Model).speedLabel(); got != "30 kHz" {
-		t.Errorf(`burst "+++" from 2 kHz = %q, want 30 kHz`, got)
+	if got := m.(Model).speedLabel(); got != "MAX" {
+		t.Errorf(`burst "+++" from 100 kHz = %q, want MAX`, got)
 	}
 	m, _ = m.Update(bt.KeyMsg{Type: bt.KeyRunes, Runes: []rune(" e")})
 	if m.(Model).running || !m.(Model).editing {
@@ -228,5 +229,17 @@ func TestKeyBurstIsHandledKeyByKey(t *testing.T) {
 	}
 	if len(sp.keys) == 0 || sp.keys[len(sp.keys)-1] != keyUp {
 		t.Errorf("w in a burst should still reach the game, keys=%v", sp.keys)
+	}
+}
+
+func TestStartProgramByName(t *testing.T) {
+	sp := newSpy()
+	progs := []Program{{Name: "demo.asm", Src: "nop\n"}, {Name: "snake.asm", Src: "nop\nnop\n"}}
+	md := New(sp, progs, WithStartProgram("snake.asm")).(Model)
+	if md.cur != 1 || len(md.srcLine) != 2 {
+		t.Errorf("should start on snake.asm, got %q", md.progs[md.cur].Name)
+	}
+	if md := New(newSpy(), progs, WithStartProgram("missing.asm")).(Model); md.cur != 0 {
+		t.Error("unknown start program should fall back to the first one")
 	}
 }

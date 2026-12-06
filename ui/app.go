@@ -49,7 +49,7 @@ const (
 // speeds are the clock steps for +/- (Hz); 0 means MAX (as fast as the budget allows).
 var speeds = []int{1, 2, 5, 10, 30, 100, 300, 1_000, 2_000, 3_000, 10_000, 30_000, 100_000, 300_000, 1_000_000, 0}
 
-const defaultSpeed = 8 // 2 kHz
+const defaultSpeed = 12 // 100 kHz: real games need ~40–60 kHz (demo.asm ~620 kHz)
 
 type tickMsg time.Time
 
@@ -75,7 +75,8 @@ type Model struct {
 	ipsCount uint64
 
 	editorState
-	assemble func(string) asm.Program
+	assemble  func(string) asm.Program
+	startName string // program to show first (WithStartProgram)
 
 	booting   bool // fake BIOS screen before the machine starts
 	bootFrame int
@@ -102,7 +103,13 @@ func New(m Machine, progs []Program, opts ...Option) tea.Model {
 	for _, o := range opts {
 		o(&md)
 	}
-	md.load(0)
+	start := 0
+	for i, p := range md.progs {
+		if p.Name == md.startName {
+			start = i
+		}
+	}
+	md.load(start)
 	return md
 }
 

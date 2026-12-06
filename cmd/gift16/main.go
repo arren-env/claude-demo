@@ -31,7 +31,7 @@ func main() {
 		}
 	}
 
-	if _, err := tea.NewProgram(ui.New(m, progs, ui.WithBoot()), tea.WithAltScreen()).Run(); err != nil {
+	if _, err := tea.NewProgram(ui.New(m, progs, ui.WithBoot(), ui.WithStartProgram("snake.asm")), tea.WithAltScreen()).Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "gift16:", err)
 		os.Exit(1)
 	}
