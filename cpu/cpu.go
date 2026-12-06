@@ -154,8 +154,23 @@ func (c *CPU) exec() {
 		c.write(imm, c.R[b])
 	case 0x07:
 		c.write(c.R[a]+imm, c.R[b])
+	case 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x1A:
+		c.aluStore(a, code, c.R[b])
+	case 0x18, 0x19: // shift count is the raw 4-bit b field
+		c.aluStore(a, code, w&0xF)
+	case 0x1B, 0x1C, 0x1D:
+		c.aluStore(a, code, 0)
+	case 0x20, 0x21, 0x25, 0x2A:
+		c.aluStore(a, code, imm)
 	default:
 		c.fault(code, pc)
+	}
+}
+
+// aluStore runs the ALU on R[a] and writes the result back unless it is a compare.
+func (c *CPU) aluStore(a uint16, code uint8, y uint16) {
+	if res, store := c.alu(code, c.R[a], y); store {
+		c.R[a] = res
 	}
 }
 
