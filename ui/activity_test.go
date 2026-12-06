@@ -110,6 +110,36 @@ func TestPausedShowsExactLine(t *testing.T) {
 
 }
 
+func TestRegisterPaneRefreshesAtReadableRate(t *testing.T) {
+	m := ticks(realGame(t, "blockfall.asm"), 15)
+	registers := func(m bt.Model) string { return m.(Model).paneRegisters(middleW, 10) }
+	first := registers(m)
+	for frame := 1; frame < 15; frame++ {
+		m = ticks(m, 1)
+		if registers(m) != first {
+			t.Fatalf("register pane changed after just %d frames", frame)
+		}
+	}
+	m = ticks(m, 1)
+	if registers(m) == first {
+		t.Fatal("register pane should refresh after a quarter second")
+	}
+}
+
+func TestRegisterPaneShowsPauseAndStepImmediately(t *testing.T) {
+	m := ticks(realGame(t, "blockfall.asm"), 2)
+	m = press(m, "space")
+	md := m.(Model)
+	before := md.paneRegisters(middleW, 10)
+	if !strings.Contains(ansi.Strip(before), "NOW ") {
+		t.Fatal("pausing should immediately show the current instruction")
+	}
+	md = press(m, "s").(Model)
+	if md.paneRegisters(middleW, 10) == before {
+		t.Fatal("single-stepping should immediately refresh the registers")
+	}
+}
+
 func TestActivityExplainsSnake(t *testing.T) {
 	m := ticks(realGame(t, "snake.asm"), 120)
 	v := ansi.Strip(m.View())
