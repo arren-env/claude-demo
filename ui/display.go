@@ -35,11 +35,10 @@ func (m Model) pixelPair(top, bottom uint8) string {
 type renderCache struct {
 	pixel map[[2]uint8]string
 	mem   map[[2]cellLook]string
-	big   map[uint8]string // 2× pixels for the big game screen
 }
 
 func newRenderCache() *renderCache {
-	return &renderCache{pixel: map[[2]uint8]string{}, mem: map[[2]cellLook]string{}, big: map[uint8]string{}}
+	return &renderCache{pixel: map[[2]uint8]string{}, mem: map[[2]cellLook]string{}}
 }
 
 // vramRows renders the 32×32 VRAM as 16 rows of 32 half-block cells.

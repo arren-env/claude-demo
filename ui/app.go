@@ -86,7 +86,7 @@ type Model struct {
 	prof   profile // where the CPU spends its time (activity pane, hot lines)
 	srcTop int     // first source line shown (0-based); moves only when needed
 
-	registerSample      []string // rendered rows held between fast-play refreshes
+	registerSample      registerReadout // held between fast-play refreshes
 	registerSampleFrame uint16
 	pixel               pixelInspector
 
@@ -229,7 +229,7 @@ func (m *Model) install(src string, p asm.Program) {
 	m.prof = buildProfile(p)
 	m.srcTop = 0
 	m.acc = 0
-	m.registerSample = nil
+	m.registerSample = registerReadout{}
 	m.mach.Reset()
 	if len(p.Errors) == 0 && len(p.Words) > 0 {
 		m.mach.Load(p.Words, 0)
@@ -244,8 +244,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		md.scrollSource()
 		if md.scr == scrGame && !md.booting && !md.pixel.active && !md.traceExact() {
 			frame := md.mach.State().Frame
-			if md.registerSample == nil || m.traceExact() || frame-md.registerSampleFrame >= registerRefreshFrames {
-				md.registerSample = md.registerRows()
+			if md.registerSample.location == "" || m.traceExact() || frame-md.registerSampleFrame >= registerRefreshFrames {
+				md.registerSample = md.readRegisters()
 				md.registerSampleFrame = frame
 			}
 		}
@@ -495,9 +495,9 @@ func (m Model) footer() string {
 	if m.editing {
 		return fit(" "+m.st.hi.Render("EDITING")+m.st.dim.Render(" · ctrl+s / F5 assemble + run · esc cancel · old program keeps running until it assembles"), m.w)
 	}
-	keys := []string{"i inspect pixel", "z big screen", "space run/pause", "s step (paused)", "+/- speed", "←↑↓→/wasd play", "r reset", "p program", "e edit", "? help", "q quit"}
+	keys := []string{"i inspect pixel", "z board view", "space run/pause", "s step (paused)", "+/- speed", "←↑↓→/wasd play", "r reset", "p program", "e edit", "? help", "q quit"}
 	if m.big {
-		keys = []string{"i inspect pixel", "z full view", "←↑↓→/wasd play", "enter restart", "space pause", "+/- speed", "r reset", "p program", "? help", "q quit"}
+		keys = []string{"i inspect pixel", "z developer view", "←↑↓→/wasd play", "enter restart", "space pause", "+/- speed", "r reset", "p program", "? help", "q quit"}
 	}
 	if m.launcher {
 		keys = append([]string{"m menu"}, keys...)
@@ -588,14 +588,22 @@ func (m Model) paneDisplay(w, h int) string {
 }
 
 func (m Model) paneRegisters(w, h int) string {
-	body := m.registerSample
-	if body == nil || m.traceExact() || m.mach.State().Halted {
-		body = m.registerRows()
-	}
-	return m.pane("REGISTERS", body, w, h)
+	readout := m.currentRegisterReadout()
+	return m.pane("REGISTERS", []string{readout.location, "", readout.low, readout.high, readout.flags}, w, h)
 }
 
-func (m Model) registerRows() []string {
+type registerReadout struct {
+	location, low, high, flags string
+}
+
+func (m Model) currentRegisterReadout() registerReadout {
+	if m.registerSample.location == "" || m.traceExact() || m.mach.State().Halted {
+		return m.readRegisters()
+	}
+	return m.registerSample
+}
+
+func (m Model) readRegisters() registerReadout {
 	s := m.mach.State()
 	now, _ := cpu.Disassemble(s.Mem[:], s.PC)
 	reg := func(i int) string {
@@ -607,12 +615,11 @@ func (m Model) registerRows() []string {
 		}
 		return m.st.dim.Render("○" + n)
 	}
-	return []string{
-		m.nowLine(now),
-		"",
-		reg(0) + "  " + reg(1) + "  " + reg(2) + "  " + reg(3),
-		reg(4) + "  " + reg(5) + "  " + reg(6) + "  " + reg(7),
-		m.st.dim.Render("PC ") + m.st.hi.Render(fmt.Sprintf("%04X", s.PC)) + "  " +
+	return registerReadout{
+		location: m.nowLine(now),
+		low:      reg(0) + " " + reg(1) + " " + reg(2) + " " + reg(3),
+		high:     reg(4) + " " + reg(5) + " " + reg(6) + " " + reg(7),
+		flags: m.st.dim.Render("PC ") + m.st.hi.Render(fmt.Sprintf("%04X", s.PC)) + "  " +
 			m.st.dim.Render("SP ") + m.st.fg.Render(fmt.Sprintf("%04X", s.SP)) + "  " +
 			m.st.dim.Render("FLAGS ") + flag(s.Z, "Z") + " " + flag(s.N, "N") + " " + flag(s.C, "C"),
 	}

@@ -93,7 +93,7 @@ func (m Model) paneHelp() string {
 		k("m", "back to the game launcher"),
 		k("e", "edit source · ctrl+s / F5 assemble · esc cancel"),
 		k("i", "inspect a pixel and find its last writer"),
-		k("z", "big game screen (2×) ↔ full developer view"),
+		k("z", "board view (game left half) ↔ full developer view"),
 		k("←↑↓→  wasd", "game input (KEY port 1–4)"),
 		k("enter", "game input (KEY 5: start / restart)"),
 		k("?", "this help"),
