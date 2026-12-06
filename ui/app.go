@@ -479,9 +479,9 @@ func (m Model) footer() string {
 	if m.editing {
 		return fit(" "+m.st.hi.Render("EDITING")+m.st.dim.Render(" · ctrl+s / F5 assemble + run · esc cancel · old program keeps running until it assembles"), m.w)
 	}
-	keys := []string{"z big screen", "space run/pause", "s step (paused)", "+/- speed", "←↑↓→/wasd play", "r reset", "p program", "e edit", "? help", "q quit"}
+	keys := []string{"z board view", "space run/pause", "s step (paused)", "+/- speed", "←↑↓→/wasd play", "r reset", "p program", "e edit", "? help", "q quit"}
 	if m.big {
-		keys = []string{"z full view", "←↑↓→/wasd play", "enter restart", "space pause", "+/- speed", "r reset", "p program", "? help", "q quit"}
+		keys = []string{"z developer view", "←↑↓→/wasd play", "enter restart", "space pause", "+/- speed", "r reset", "p program", "? help", "q quit"}
 	}
 	if m.launcher {
 		keys = append([]string{"m menu"}, keys...)

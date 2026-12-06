@@ -18,7 +18,7 @@ func TestZTogglesBigScreen(t *testing.T) {
 		t.Fatal("z should switch to the big game screen")
 	}
 	v := ansi.Strip(m.View())
-	for _, want := range []string{"GAME", "SCORE", "MEMORY", "z full view"} {
+	for _, want := range []string{"GAME", "SCORE", "MEMORY", "z developer view"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("big screen missing %q", want)
 		}
@@ -32,27 +32,58 @@ func TestZTogglesBigScreen(t *testing.T) {
 	}
 }
 
-// The game picture is twice as big: every VRAM pixel is 2 columns × 1 row.
-func TestBigDisplayIsTwiceTheSize(t *testing.T) {
+// The board scales with the space it gets: s columns and s half-rows per
+// pixel, so pixels stay square.
+func TestBoardScales(t *testing.T) {
 	md := testModel(newMockCPU())
-	rows := md.bigVRAMRows(md.mach.State())
-	if len(rows) != 32 {
-		t.Fatalf("big display has %d rows, want 32", len(rows))
-	}
-	for i, r := range rows {
-		if w := ansi.StringWidth(r); w != 64 {
-			t.Fatalf("row %d is %d cells wide, want 64", i, w)
+	for _, c := range []struct{ scale, rows, cols int }{{1, 16, 32}, {2, 32, 64}, {3, 48, 96}} {
+		rows := md.bigVRAMRows(md.mach.State(), c.scale)
+		if len(rows) != c.rows {
+			t.Fatalf("scale %d: %d rows, want %d", c.scale, len(rows), c.rows)
+		}
+		for i, r := range rows {
+			if w := ansi.StringWidth(r); w != c.cols {
+				t.Fatalf("scale %d: row %d is %d wide, want %d", c.scale, i, w, c.cols)
+			}
 		}
 	}
 }
 
-func TestBigDisplayDrawsPixelsInPlace(t *testing.T) {
+func TestBoardDrawsPixelsInPlace(t *testing.T) {
 	md := testModel(newMockCPU())
 	s := md.mach.State()
 	s.Mem[int(isa.VRAM)+5*32+7] = 5 // pixel (7,5) green
-	row := ansi.Strip(md.bigVRAMRows(s)[5])
-	if got := []rune(row)[14:16]; string(got) != "██" {
-		t.Errorf("pixel (7,5) should be 2 full blocks at columns 14–15, got %q", string(got))
+	row := []rune(ansi.Strip(md.bigVRAMRows(s, 2)[5]))
+	if string(row[14:16]) != "██" {
+		t.Errorf("scale 2: pixel (7,5) should fill columns 14–15 of row 5, got %q", string(row[14:16]))
+	}
+	row = []rune(ansi.Strip(md.bigVRAMRows(s, 3)[8])) // half-rows 16,17 → both pixel row 5
+	if string(row[21:24]) != "███" {
+		t.Errorf("scale 3: pixel (7,5) should fill columns 21–23 of row 8, got %q", string(row[21:24]))
+	}
+}
+
+// The user's ask: the board takes the left half of the screen, everything
+// else the right half, and the board grows on bigger terminals.
+func TestBoardTakesLeftHalf(t *testing.T) {
+	for _, c := range []struct{ w, h, scale int }{{160, 45, 2}, {220, 60, 3}, {280, 75, 4}, {120, 40, 1}} {
+		m := press(ticks(realGame(t, "snake.asm"), 10), "z")
+		m, _ = m.Update(bt.WindowSizeMsg{Width: c.w, Height: c.h})
+		md := m.(Model)
+		if got := md.boardScale(); got != c.scale {
+			t.Errorf("%dx%d: board scale %d, want %d", c.w, c.h, got, c.scale)
+		}
+		line := []rune(ansi.Strip(strings.Split(m.View(), "\n")[1]))
+		if line[c.w/2-1] != '╮' || line[c.w/2] != '╭' {
+			t.Errorf("%dx%d: board pane should end at column %d and the side panel start right after", c.w, c.h, c.w/2)
+		}
+	}
+}
+
+func TestWithBigScreenStartsInBoardView(t *testing.T) {
+	md := New(newSpy(), []Program{{Name: "a.asm", Src: "nop\n"}}, WithBigScreen()).(Model)
+	if !md.big {
+		t.Error("WithBigScreen should start in the board view")
 	}
 }
 
@@ -102,7 +133,7 @@ func TestBigScreenStillPlays(t *testing.T) {
 
 func TestHelpMentionsBigScreen(t *testing.T) {
 	m := press(asTea(testModel(newSpy())), "?")
-	if !strings.Contains(ansi.Strip(m.View()), "big game screen") {
+	if !strings.Contains(ansi.Strip(m.View()), "board view") {
 		t.Error("help should explain z")
 	}
 }

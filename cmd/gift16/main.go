@@ -45,7 +45,7 @@ func main() {
 		}
 	}
 
-	opts := []ui.Option{ui.WithBoot(), ui.WithStartProgram("snake.asm"), ui.WithLauncher("")}
+	opts := []ui.Option{ui.WithBoot(), ui.WithStartProgram("snake.asm"), ui.WithLauncher(""), ui.WithBigScreen()}
 	if *skip {
 		opts = append(opts, ui.WithSkipIntro())
 	}
