@@ -88,6 +88,7 @@ type Model struct {
 
 	registerSample      []string // rendered rows held between fast-play refreshes
 	registerSampleFrame uint16
+	pixel               pixelInspector
 
 	booting   bool // fake BIOS screen before the machine starts
 	bootFrame int
@@ -241,7 +242,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	next, cmd := m.update(msg)
 	if md, ok := next.(Model); ok {
 		md.scrollSource()
-		if md.scr == scrGame && !md.booting && !md.traceExact() {
+		if md.scr == scrGame && !md.booting && !md.pixel.active && !md.traceExact() {
 			frame := md.mach.State().Frame
 			if md.registerSample == nil || m.traceExact() || frame-md.registerSampleFrame >= registerRefreshFrames {
 				md.registerSample = md.registerRows()
@@ -279,6 +280,10 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case m.editing:
 			return m.updateEditor(msg)
 		}
+		if m.pixel.active && k != "q" {
+			m.pixel.key(k)
+			return m, nil
+		}
 		switch k {
 		case "q":
 			return m.quit()
@@ -288,6 +293,8 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case "e":
 			m.startEditing()
+		case "i":
+			m.inspectPixel()
 		case "?":
 			m.help = true
 		case "z":
@@ -318,6 +325,10 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 	case tickMsg:
+		if m.pixel.active {
+			m.lastTick = time.Time(msg)
+			return m, tick()
+		}
 		switch {
 		case m.booting:
 			m.bootStep()
@@ -411,7 +422,7 @@ func (m Model) View() string {
 	var body string
 	if m.help {
 		body = lipgloss.Place(m.w, bodyH, lipgloss.Center, lipgloss.Center, m.paneHelp())
-	} else if m.big && !m.editing {
+	} else if m.big && !m.editing && !m.pixel.active {
 		body = m.viewBig(bodyH)
 	} else {
 		left := m.paneSource(m.leftW(), bodyH)
@@ -450,6 +461,8 @@ func (m Model) header() string {
 	s := m.mach.State()
 	state := m.st.ok.Render("▶ RUNNING")
 	switch {
+	case m.pixel.active:
+		state = m.st.hi.Render("◈ INSPECTING")
 	case s.Fault != "":
 		state = m.st.err.Render("■ FAULT " + s.Fault)
 	case s.Halted:
@@ -476,12 +489,15 @@ func (m Model) header() string {
 }
 
 func (m Model) footer() string {
+	if m.pixel.active {
+		return fit(" "+m.st.hi.Render("←↑↓→ select pixel")+" · i / esc close inspector · q quit", m.w)
+	}
 	if m.editing {
 		return fit(" "+m.st.hi.Render("EDITING")+m.st.dim.Render(" · ctrl+s / F5 assemble + run · esc cancel · old program keeps running until it assembles"), m.w)
 	}
-	keys := []string{"z big screen", "space run/pause", "s step (paused)", "+/- speed", "←↑↓→/wasd play", "r reset", "p program", "e edit", "? help", "q quit"}
+	keys := []string{"i inspect pixel", "z big screen", "space run/pause", "s step (paused)", "+/- speed", "←↑↓→/wasd play", "r reset", "p program", "e edit", "? help", "q quit"}
 	if m.big {
-		keys = []string{"z full view", "←↑↓→/wasd play", "enter restart", "space pause", "+/- speed", "r reset", "p program", "? help", "q quit"}
+		keys = []string{"i inspect pixel", "z full view", "←↑↓→/wasd play", "enter restart", "space pause", "+/- speed", "r reset", "p program", "? help", "q quit"}
 	}
 	if m.launcher {
 		keys = append([]string{"m menu"}, keys...)
@@ -494,9 +510,15 @@ func (m Model) footer() string {
 const regsH = 7
 
 func (m Model) columnMiddle(h int) string {
+	var details string
+	if m.pixel.active {
+		details = m.panePixel(middleW, regsH)
+	} else {
+		details = m.paneRegisters(middleW, regsH)
+	}
 	return lipgloss.JoinVertical(lipgloss.Left,
 		m.paneDisplay(middleW, dispH),
-		m.paneRegisters(middleW, regsH),
+		details,
 		m.paneActivity(middleW, h-dispH-regsH))
 }
 
@@ -507,6 +529,9 @@ func (m Model) paneSource(w, h int) string {
 	}
 	exact := m.traceExact()
 	pcLine := m.prog.AddrToLine[m.mach.State().PC] // 0 = unknown
+	if m.pixel.active {
+		exact, pcLine = true, m.focusLine()
+	}
 	heat := &m.mach.State().Heat.Fetch
 	inner := h - 2
 	body := make([]string, 0, inner)

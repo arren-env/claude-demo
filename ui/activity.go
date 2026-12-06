@@ -167,6 +167,12 @@ func (m Model) traceExact() bool {
 // the PC line when tracing exactly, otherwise the first line of the
 // routine where most time goes (it changes rarely, so the view is steady).
 func (m Model) focusLine() int {
+	if m.pixel.active {
+		if write, ok := m.mach.State().LastPixelWrite(m.pixel.addr()); ok {
+			return m.prog.AddrToLine[write.PC]
+		}
+		return 0
+	}
 	if m.traceExact() {
 		return m.prog.AddrToLine[m.mach.State().PC]
 	}

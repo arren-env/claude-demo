@@ -22,6 +22,13 @@ type Access struct {
 	Kind AccessKind
 }
 
+// PixelWrite records the instruction that most recently stored a VRAM word.
+type PixelWrite struct {
+	PC    uint16
+	Words [2]uint16
+	valid bool
+}
+
 // Heat holds a 0–255 glow per cell per access kind; the CPU sets 255 on access.
 type Heat struct{ Fetch, Read, Write [4096]uint8 }
 
@@ -54,6 +61,7 @@ type CPU struct {
 	rng     uint16
 	tracing bool
 	trace   []Access
+	pixels  [isa.MemSize - isa.VRAM]PixelWrite
 }
 
 const addrMask = isa.MemSize - 1
@@ -75,8 +83,21 @@ func (c *CPU) Reset() {
 // Load copies words into memory starting at origin (wrapping).
 func (c *CPU) Load(words []uint16, origin uint16) {
 	for i, v := range words {
-		c.Mem[(int(origin)+i)&addrMask] = v
+		addr := (int(origin) + i) & addrMask
+		c.Mem[addr] = v
+		if addr >= int(isa.VRAM) {
+			c.pixels[addr-int(isa.VRAM)] = PixelWrite{}
+		}
 	}
+}
+
+// LastPixelWrite returns the writer of a memory-mapped pixel, if any.
+func (c *CPU) LastPixelWrite(addr uint16) (PixelWrite, bool) {
+	if addr < isa.VRAM || addr >= isa.MemSize {
+		return PixelWrite{}, false
+	}
+	write := c.pixels[addr-isa.VRAM]
+	return write, write.valid
 }
 
 // State returns the CPU itself so the UI can read it without copying.
@@ -124,11 +145,17 @@ func (c *CPU) read(a uint16) uint16 {
 	return c.Mem[a]
 }
 
-func (c *CPU) write(a, v uint16) {
+func (c *CPU) write(a, v, pc uint16) {
 	a &= addrMask
 	c.touch(a, Write)
 	if a >= isa.KEY && a <= 0xBFF {
 		return // I/O page: writes ignored
+	}
+	if a >= isa.VRAM {
+		pc &= addrMask
+		c.pixels[a-isa.VRAM] = PixelWrite{
+			PC: pc, Words: [2]uint16{c.Mem[pc], c.Mem[(pc+1)&addrMask]}, valid: true,
+		}
 	}
 	c.Mem[a] = v
 }
@@ -182,9 +209,9 @@ func (c *CPU) exec() {
 	case 0x05:
 		c.R[a] = c.read(c.R[b] + imm)
 	case 0x06:
-		c.write(imm, c.R[b])
+		c.write(imm, c.R[b], pc)
 	case 0x07:
-		c.write(c.R[a]+imm, c.R[b])
+		c.write(c.R[a]+imm, c.R[b], pc)
 	case 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x1A:
 		c.aluStore(a, code, c.R[b])
 	case 0x18, 0x19: // shift count is the raw 4-bit b field
@@ -200,12 +227,12 @@ func (c *CPU) exec() {
 			c.PC = imm & addrMask
 		}
 	case 0x38: // call
-		c.push(c.PC)
+		c.push(c.PC, pc)
 		c.PC = imm & addrMask
 	case 0x39: // ret
 		c.PC = c.pop() & addrMask
 	case 0x3A:
-		c.push(c.R[b])
+		c.push(c.R[b], pc)
 	case 0x3B:
 		c.R[a] = c.pop()
 	default:
@@ -230,9 +257,9 @@ func (c *CPU) cond(code uint8) bool {
 	}
 }
 
-func (c *CPU) push(v uint16) {
+func (c *CPU) push(v, pc uint16) {
 	c.SP = (c.SP - 1) & addrMask
-	c.write(c.SP, v)
+	c.write(c.SP, v, pc)
 }
 
 func (c *CPU) pop() uint16 {

@@ -51,6 +51,15 @@ func (m Model) vramRows(s *cpu.CPU) []string {
 		for x := 0; x < 32; x++ {
 			top := s.Mem[int(isa.VRAM)+(2*y)*32+x]
 			bot := s.Mem[int(isa.VRAM)+(2*y+1)*32+x]
+			if m.pixel.active && x == m.pixel.x && y == m.pixel.y/2 {
+				topSelected := m.pixel.y%2 == 0
+				other := top
+				if topSelected {
+					other = bot
+				}
+				b.WriteString(m.inspectCell(topSelected, m.th.Palette[other&15]))
+				continue
+			}
 			b.WriteString(m.pixelPair(uint8(top), uint8(bot)))
 		}
 		rows[y] = b.String()

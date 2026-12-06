@@ -74,11 +74,22 @@ func (m Model) memPair(top, bot cellLook) string {
 // cell (x, y) shows word (2y)*64+x on top and (2y+1)*64+x below.
 func (m Model) memoryRows(s *cpu.CPU) []string {
 	rows := make([]string, 32)
+	selected := int(m.pixel.addr())
 	var b strings.Builder
 	for y := 0; y < 32; y++ {
 		b.Reset()
 		for x := 0; x < 64; x++ {
-			b.WriteString(m.memPair(look(s, (2*y)*64+x), look(s, (2*y+1)*64+x)))
+			top, bottom := (2*y)*64+x, (2*y+1)*64+x
+			if m.pixel.active && (selected == top || selected == bottom) {
+				topSelected := selected == top
+				other := top
+				if topSelected {
+					other = bottom
+				}
+				b.WriteString(m.inspectCell(topSelected, m.cellColour(look(s, other))))
+				continue
+			}
+			b.WriteString(m.memPair(look(s, top), look(s, bottom)))
 		}
 		rows[y] = b.String()
 	}
