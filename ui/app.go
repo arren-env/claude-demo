@@ -74,15 +74,34 @@ type Model struct {
 	ipsFrom  time.Time
 	ipsCount uint64
 
+	editorState
+	assemble func(string) asm.Program
+
+	booting   bool // fake BIOS screen before the machine starts
+	bootFrame int
+	help      bool // keys overlay
+
 	th    Theme
 	st    styles
 	cache *renderCache
 }
 
 // New builds the UI around a machine and the list of bundled programs.
-func New(m Machine, progs []Program) tea.Model {
-	md := Model{mach: m, progs: progs, running: true, speed: defaultSpeed, th: GiftPhosphor, cache: newRenderCache()}
+func New(m Machine, progs []Program, opts ...Option) tea.Model {
+	md := Model{
+		mach:     m,
+		progs:    append([]Program(nil), progs...), // edits must not change the caller's list
+		running:  true,
+		speed:    defaultSpeed,
+		assemble: asm.Assemble,
+		th:       GiftPhosphor,
+		cache:    newRenderCache(),
+	}
 	md.st = newStyles(md.th)
+	md.ed = newEditor(md.th)
+	for _, o := range opts {
+		o(&md)
+	}
 	md.load(0)
 	return md
 }
@@ -144,15 +163,23 @@ func (m *Model) measureIPS(now time.Time) {
 
 // load assembles program i and loads it into a freshly reset machine.
 func (m *Model) load(i int) {
-	m.mach.Reset()
 	if i < 0 || i >= len(m.progs) {
+		m.mach.Reset()
 		return
 	}
 	m.cur = i
-	m.srcLine = strings.Split(strings.TrimRight(m.progs[i].Src, "\n"), "\n")
-	m.prog = asm.Assemble(m.progs[i].Src)
-	if len(m.prog.Errors) == 0 && len(m.prog.Words) > 0 {
-		m.mach.Load(m.prog.Words, 0)
+	m.install(m.progs[i].Src, m.assemble(m.progs[i].Src))
+}
+
+// install shows src in the source pane and puts the assembled program
+// into a freshly reset machine.
+func (m *Model) install(src string, p asm.Program) {
+	m.srcLine = strings.Split(strings.TrimRight(src, "\n"), "\n")
+	m.prog = p
+	m.acc = 0
+	m.mach.Reset()
+	if len(p.Errors) == 0 && len(p.Words) > 0 {
+		m.mach.Load(p.Words, 0)
 	}
 }
 
@@ -162,10 +189,32 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.w, m.h = msg.Width, msg.Height
+		m.sizeEditor()
 	case tea.KeyMsg:
-		switch k := msg.String(); k {
-		case "q", "ctrl+c":
+		k := msg.String()
+		switch {
+		case k == "ctrl+c":
 			return m, tea.Quit
+		case m.booting: // any key skips the boot screen
+			m.booting = false
+			return m, nil
+		case m.help: // any key closes help
+			m.help = false
+			return m, nil
+		case m.editing:
+			return m.updateEditor(msg)
+		}
+		switch k {
+		case "q":
+			return m, tea.Quit
+		case "e":
+			m.startEditing()
+		case "?":
+			m.help = true
+		case "p":
+			if len(m.progs) > 0 {
+				m.load((m.cur + 1) % len(m.progs))
+			}
 		case " ":
 			m.running = !m.running
 		case "+", "=":
@@ -174,7 +223,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.speed = max(m.speed-1, 0)
 		case "r":
 			m.load(m.cur)
-			m.acc = 0
 		case "s":
 			// Paused: single-step. Running: it's the WASD "down" key.
 			if !m.running {
@@ -188,9 +236,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 	case tickMsg:
-		m.mach.Tick()
-		if m.running {
+		switch {
+		case m.booting:
+			m.bootStep()
+		case m.running:
+			m.mach.Tick()
 			m.runFrame()
+		default:
+			m.mach.Tick()
 		}
 		m.mach.State().Heat.Decay(heatDecayFrame)
 		m.measureIPS(time.Time(msg))
@@ -224,28 +277,29 @@ func (m Model) View() string {
 		return ""
 	case m.w < compactW || m.h < compactH:
 		return m.viewResize()
+	case m.booting:
+		return m.viewBoot()
 	}
 	full := m.w >= fullW && m.h >= fullH
 	bodyH := m.h - 2 // header + footer
 
-	var cols []string
-	if full {
-		leftW := m.w - middleW - rightW
-		cols = []string{
-			m.paneSource(leftW, bodyH),
-			m.columnMiddle(bodyH),
-			lipgloss.JoinVertical(lipgloss.Left,
-				m.paneMemory(rightW, memH),
-				m.paneDisasm(rightW, bodyH-memH)),
-		}
+	var body string
+	if m.help {
+		body = lipgloss.Place(m.w, bodyH, lipgloss.Center, lipgloss.Center, m.paneHelp())
 	} else {
-		cols = []string{m.paneSource(m.w-middleW, bodyH), m.columnMiddle(bodyH)}
+		left := m.paneSource(m.leftW(), bodyH)
+		if m.editing {
+			left = m.paneEditor(m.leftW(), bodyH)
+		}
+		cols := []string{left, m.columnMiddle(bodyH)}
+		if full {
+			cols = append(cols, lipgloss.JoinVertical(lipgloss.Left,
+				m.paneMemory(rightW, memH),
+				m.paneDisasm(rightW, bodyH-memH)))
+		}
+		body = lipgloss.JoinHorizontal(lipgloss.Top, cols...)
 	}
-	return strings.Join([]string{
-		m.header(),
-		lipgloss.JoinHorizontal(lipgloss.Top, cols...),
-		m.footer(),
-	}, "\n")
+	return strings.Join([]string{m.header(), body, m.footer()}, "\n")
 }
 
 func (m Model) viewResize() string {
@@ -289,6 +343,9 @@ func (m Model) header() string {
 }
 
 func (m Model) footer() string {
+	if m.editing {
+		return fit(" "+m.st.hi.Render("EDITING")+m.st.dim.Render(" · ctrl+s / F5 assemble + run · esc cancel · old program keeps running until it assembles"), m.w)
+	}
 	keys := []string{"space run/pause", "s step (paused)", "+/- speed", "←↑↓→/wasd play", "r reset", "p program", "e edit", "? help", "q quit"}
 	return fit(" "+m.st.dim.Render(strings.Join(keys, " · ")), m.w)
 }
