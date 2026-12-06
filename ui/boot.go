@@ -90,6 +90,7 @@ func (m Model) paneHelp() string {
 		k("+  -", "clock speed: 1 Hz … 1 MHz, MAX"),
 		k("r", "reset and reload the program"),
 		k("p", "next program"),
+		k("m", "back to the game launcher"),
 		k("e", "edit source · ctrl+s / F5 assemble · esc cancel"),
 		k("←↑↓→  wasd", "game input (KEY port 1–4)"),
 		k("enter", "game input (KEY 5: start / restart)"),

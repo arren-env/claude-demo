@@ -144,3 +144,7 @@ func (m Model) paneEditor(w, h int) string {
 	}
 	return m.pane(name+" · ctrl+s assemble · esc cancel", body, w, h)
 }
+
+// WithStartProgram picks the program shown first, by name (e.g. "snake.asm").
+// An unknown name keeps the first program.
+func WithStartProgram(name string) Option { return func(m *Model) { m.startName = name } }
